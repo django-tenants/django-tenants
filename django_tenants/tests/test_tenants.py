@@ -1421,6 +1421,43 @@ class CloneSchemaTest(BaseTestCase):
             cursor.execute('SELECT "FlagName" FROM "d8-hyphen".flagged')
             self.assertEqual(cursor.fetchall(), [('first',)])
 
+    def test_clone_schema_quotes_table_and_column_names_that_need_it(self):
+        """Table and column names pg_get_tabledef() writes are quoted whenever they need to be.
+
+        It quoted a name only if it had a capital letter or was a reserved keyword, so a name with a hyphen, one
+        that starts with a digit, or a type/function-name keyword such as ``left`` went into the CREATE TABLE bare
+        and the clone failed with a syntax error; a name with a double quote in it was not escaped.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s9-hyphen')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s9.test.com').save()
+
+        columns = ['id', 'kind', 'FlagName', 'my-col', '1st', 'left', 'user', 'say"hi']
+        quoted = ', '.join('"%s"' % c.replace('"', '""') for c in columns[2:])
+        with connection.cursor() as cursor:
+            # An enum is information_schema's USER-DEFINED, which sends the table through pg_get_tabledef().
+            cursor.execute('CREATE TYPE "s9-hyphen".flag_kind AS ENUM (\'a\', \'b\')')
+            cursor.execute(
+                'CREATE TABLE "s9-hyphen"."Flag-Items" (id serial PRIMARY KEY, kind "s9-hyphen".flag_kind, %s)'
+                % ', '.join('%s text' % c for c in quoted.split(', '))
+            )
+            cursor.execute(
+                'INSERT INTO "s9-hyphen"."Flag-Items" (kind, %s) VALUES (\'a\', %s)'
+                % (quoted, ', '.join(['%s'] * 6)), ['f', 'm', '1', 'l', 'u', 's']
+            )
+
+        CloneSchema().clone_schema(base_schema_name='s9-hyphen', new_schema_name='d9-hyphen')
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'd9-hyphen' AND table_name = 'Flag-Items' ORDER BY ordinal_position"
+            )
+            self.assertEqual([row[0] for row in cursor.fetchall()], columns)
+            cursor.execute('SELECT %s FROM "d9-hyphen"."Flag-Items"' % quoted)
+            self.assertEqual(cursor.fetchall(), [('f', 'm', '1', 'l', 'u', 's')])
+
     def test_clone_schema_keeps_unique_constraint_names(self):
         """A clone's unique constraints carry their source's names.
 
