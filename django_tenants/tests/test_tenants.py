@@ -1252,8 +1252,11 @@ class CloneSchemaTest(BaseTestCase):
 
         That is SQL-standard bodies (BEGIN ATOMIC and RETURN), argument defaults and an aggregate's transition
         function: none of them looks at the search path again when called. A function calling one created after
-        it is cloned too.
+        it is cloned too. An unqualified name in a routine finds the clone's object even when public has one of
+        the same name, while a name only public has still finds public's. A routine taking one of the schema's own
+        types keeps its privileges and comment.
         """
+        self.addCleanup(self._drop_public_functions)
         Client = get_tenant_model()
         tenant = Client(schema_name='s21-hyphen')
         tenant.save()
@@ -1277,6 +1280,20 @@ class CloneSchemaTest(BaseTestCase):
             cursor.execute('CREATE FUNCTION "s21-hyphen".z_callee() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$')
             cursor.execute('CREATE FUNCTION "s21-hyphen".a_caller() RETURNS int LANGUAGE sql '
                            'AS $$ SELECT "s21-hyphen".z_callee() $$')
+            cursor.execute('CREATE TYPE "s21-hyphen".mood AS ENUM (\'happy\', \'sad\')')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".is_happy(m "s21-hyphen".mood) RETURNS boolean LANGUAGE sql '
+                           "RETURN m = 'happy'")
+            cursor.execute('COMMENT ON FUNCTION "s21-hyphen".is_happy("s21-hyphen".mood) IS \'mood check\'')
+            cursor.execute("CREATE FUNCTION public.dt_clone_test_helper() RETURNS text LANGUAGE sql RETURN 'public'")
+            cursor.execute("CREATE FUNCTION public.dt_clone_test_public_only() RETURNS text LANGUAGE sql "
+                           "RETURN 'public only'")
+            cursor.execute("CREATE FUNCTION \"s21-hyphen\".dt_clone_test_helper() RETURNS text LANGUAGE sql RETURN 'tenant'")
+            cursor.execute('CREATE FUNCTION "s21-hyphen".helped() RETURNS text LANGUAGE sql '
+                           'BEGIN ATOMIC SELECT "s21-hyphen".dt_clone_test_helper() || public.dt_clone_test_public_only(); END')
+            # Replacing it moves its pg_proc row after helped's, so helped is created first, when public already
+            # has a function of that name and the clone does not yet.
+            cursor.execute("CREATE OR REPLACE FUNCTION \"s21-hyphen\".dt_clone_test_helper() RETURNS text LANGUAGE sql "
+                           "RETURN 'tenant'")
 
         CloneSchema().clone_schema(base_schema_name='s21-hyphen', new_schema_name='d21')
 
@@ -1287,6 +1304,14 @@ class CloneSchemaTest(BaseTestCase):
             cursor.execute("SELECT aggtransfn::regprocedure::text FROM pg_aggregate "
                            "WHERE aggfnoid = 'd21.total(bigint)'::regprocedure")
             self.assertEqual(cursor.fetchone(), ('d21.add_up(bigint,bigint)',))
+            cursor.execute("SELECT d21.helped(), d21.is_happy('happy'), "
+                           "obj_description('d21.is_happy(d21.mood)'::regprocedure, 'pg_proc')")
+            self.assertEqual(cursor.fetchone(), ('tenantpublic only', True, 'mood check'))
+
+    @staticmethod
+    def _drop_public_functions():
+        with connection.cursor() as cursor:
+            cursor.execute('DROP FUNCTION IF EXISTS public.dt_clone_test_helper(), public.dt_clone_test_public_only() CASCADE')
 
     def test_clone_schema_views_keep_their_security_options(self):
         """Views keep security_invoker, security_barrier and check_option.

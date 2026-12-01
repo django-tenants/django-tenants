@@ -3087,7 +3087,9 @@ BEGIN
     -- SET search_path = '';
     -- Issue#126: concatenate public with the source schema to pick up public stuff...
     -- EXECUTE 'SET search_path = ' || quote_ident(source_schema) ;
-    spath_tmp = 'SET search_path = ' || quote_ident(source_schema) || ', public';
+    -- Only the source schema, so that the deparsed routines name anything in public as public.x: they are
+    -- created with only the clone in the search path, where an unqualified name must not reach public.
+    spath_tmp = 'SET search_path = ' || quote_ident(source_schema);
     EXECUTE spath_tmp;
     SELECT setting INTO v_dummy FROM pg_settings WHERE name = 'search_path';
     -- RAISE WARNING 'DEBUGGGG: search_path changed to source schema + public:%', v_dummy;
@@ -3269,8 +3271,8 @@ BEGIN
       RAISE NOTICE '   FUNCTIONS cloned: %', LPAD(cnt::text, 5, ' ');
     END IF;
 
-    -- The routines were deparsed with the source schema first in the search path, so names in them that resolve
-    -- there come out unqualified. Create them with the clone first instead: whatever Postgres binds at CREATE
+    -- The routines were deparsed with just the source schema in the search path, so names in them that resolve
+    -- there come out unqualified. Create them with just the clone in it instead: whatever Postgres binds at CREATE
     -- time (SQL-standard BEGIN ATOMIC and RETURN bodies, argument defaults, argument and result types, an
     -- aggregate's transition function) then binds to the clone's objects, not the source tenant's. Bodies kept
     -- as strings are not checked, as pg_dump does, so one routine may call another created after it. What is
@@ -3278,7 +3280,7 @@ BEGIN
     -- fails is tried again after the others; when a round makes no progress the first failure is raised.
     IF NOT bDDLOnly THEN
       spath_tmp := current_setting('check_function_bodies');
-      PERFORM set_config('search_path', quote_ident(dest_schema) || ', public', true);
+      PERFORM set_config('search_path', quote_ident(dest_schema), true);
       PERFORM set_config('check_function_bodies', 'off', true);
       LOOP
         routinesleft := ARRAY[]::text[];
@@ -3752,7 +3754,8 @@ BEGIN
     SELECT 'COMMENT ON ' || CASE WHEN p.prokind = 'f' THEN 'FUNCTION ' WHEN p.prokind = 'p' THEN 'PROCEDURE ' WHEN p.prokind = 'a' THEN 'AGGREGATE ' END ||
     -- Issue#140
     -- dest_schema || '.' || p.proname || ' (' || oidvectortypes(p.proargtypes) || ')'
-    quote_ident(dest_schema) || '.' || p.proname || ' (' || oidvectortypes(p.proargtypes) || ')'
+    -- The clone's routines take the clone's own types, so name a source-schema argument type by its clone twin.
+    quote_ident(dest_schema) || '.' || quote_ident(p.proname) || ' (' || COALESCE((SELECT string_agg(format_type(COALESCE(dt.oid, a.typ), NULL), ', ' ORDER BY a.n) FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS a(typ, n) LEFT JOIN pg_type st ON st.oid = a.typ AND st.typnamespace = p.pronamespace LEFT JOIN pg_type dt ON dt.typname = st.typname AND dt.typnamespace = (SELECT dn.oid FROM pg_namespace dn WHERE dn.nspname = dest_schema)), '') || ')' ||
     -- Issue#74 Fix
     -- ' IS ''' || d.description || ''';' as ddl
     ' IS '   || quote_literal(d.description) || ';' as ddl
@@ -3821,7 +3824,8 @@ BEGIN
       AND n.nspname = quote_ident(source_schema) COLLATE pg_catalog.default AND pg_catalog.obj_description(c.oid, 'pg_collation') IS NOT NULL
     UNION
     SELECT 'COMMENT ON ' || CASE WHEN proisagg THEN 'AGGREGATE ' ELSE 'FUNCTION ' END ||
-    dest_schema || '.' || p.proname || ' (' || oidvectortypes(p.proargtypes) || ')'
+    -- The clone's routines take the clone's own types, so name a source-schema argument type by its clone twin.
+    quote_ident(dest_schema) || '.' || quote_ident(p.proname) || ' (' || COALESCE((SELECT string_agg(format_type(COALESCE(dt.oid, a.typ), NULL), ', ' ORDER BY a.n) FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS a(typ, n) LEFT JOIN pg_type st ON st.oid = a.typ AND st.typnamespace = p.pronamespace LEFT JOIN pg_type dt ON dt.typname = st.typname AND dt.typnamespace = (SELECT dn.oid FROM pg_namespace dn WHERE dn.nspname = dest_schema)), '') || ')' ||
     -- Issue#74 Fix
     -- ' IS ''' || d.description || ''';' as ddl
     ' IS '   || quote_literal(d.description) || ';' as ddl
@@ -4207,7 +4211,8 @@ BEGIN
       -- Issue#78 FIX: handle case-sensitive names with quote_ident() on rp.routine_name
       -- Issue#131: do the same for schema/owners
       -- SELECT 'GRANT ' || rp.privilege_type || ' ON ' || COALESCE(r.routine_type, 'FUNCTION') || ' ' || quote_ident(dest_schema) || '.' || quote_ident(rp.routine_name) || ' (' || pg_get_function_identity_arguments(p.oid) || ') TO ' || string_agg(distinct rp.grantee, ',') || ';' as func_dcl
-      SELECT 'GRANT ' || rp.privilege_type || ' ON ' || COALESCE(r.routine_type, 'FUNCTION') || ' ' || quote_ident(dest_schema) || '.' || quote_ident(rp.routine_name) || ' (' || pg_get_function_identity_arguments(p.oid) || ') TO "' || string_agg(distinct rp.grantee, '","') || '";' as func_dcl
+      -- The clone's routines take the clone's own types, so name a source-schema argument type by its clone twin.
+      SELECT 'GRANT ' || rp.privilege_type || ' ON ' || COALESCE(r.routine_type, 'FUNCTION') || ' ' || quote_ident(dest_schema) || '.' || quote_ident(rp.routine_name) || ' (' || COALESCE((SELECT string_agg(format_type(COALESCE(dt.oid, a.typ), NULL), ', ' ORDER BY a.n) FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS a(typ, n) LEFT JOIN pg_type st ON st.oid = a.typ AND st.typnamespace = p.pronamespace LEFT JOIN pg_type dt ON dt.typname = st.typname AND dt.typnamespace = (SELECT dn.oid FROM pg_namespace dn WHERE dn.nspname = dest_schema)), '') || ') TO "' || string_agg(distinct rp.grantee, '","') || '";' as func_dcl
       FROM information_schema.routine_privileges rp, information_schema.routines r, pg_proc p, pg_namespace n
       -- Issue#140
       -- WHERE rp.routine_schema = quote_ident(source_schema)
@@ -4218,7 +4223,7 @@ BEGIN
         AND rp.routine_schema = n.nspname
         AND n.oid = p.pronamespace
         AND p.proname = r.routine_name
-      GROUP BY rp.privilege_type, r.routine_type, rp.routine_name, pg_get_function_identity_arguments(p.oid)
+      GROUP BY rp.privilege_type, r.routine_type, rp.routine_name, p.oid
     LOOP
       BEGIN
         cnt := cnt + 1;
