@@ -2274,7 +2274,9 @@ BEGIN
       select count(*) into cnt2 from pg_class c, pg_attribute a, pg_namespace n
           -- Issue#140
           -- where a.attrelid = c.oid and c.relname = quote_ident(tblname) and n.oid = c.relnamespace and n.nspname = quote_ident(source_schema) and a.attidentity = 'a';
-          where a.attrelid = c.oid and c.relname = quote_ident(tblname) and n.oid = c.relnamespace and n.nspname = source_schema and a.attidentity = 'a';
+          -- relname is the table's own name, so it is compared with tblname as it is: quote_ident(tblname) never matched
+          -- a name that needs quoting, OVERRIDING SYSTEM VALUE was left off, and copying the rows failed.
+          where a.attrelid = c.oid and c.relname = tblname and n.oid = c.relnamespace and n.nspname = source_schema and a.attidentity = 'a';
       buffer3 := '';
       IF cnt2 > 0 THEN
           buffer3 := ' OVERRIDING SYSTEM VALUE';
