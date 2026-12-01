@@ -3586,34 +3586,21 @@ BEGIN
       FROM pg_policies WHERE schemaname = source_schema ORDER BY policyname
     LOOP
       cnt := cnt + 1;
+      -- The search path is empty here, so pg_policies qualifies every table and function a policy reads with its
+      -- schema. Point the source schema's at the clone's, as for views and rules; otherwise the clone's policy
+      -- would filter its rows by the source tenant's data.
+      buffer := REPLACE(arec.definition, quote_ident(source_schema) || '.', quote_ident(dest_schema) || '.');
       IF bDDLOnly THEN
-        RAISE INFO '%', arec.definition;
+        RAISE INFO '%', buffer;
       ELSE
-        IF bDebug THEN RAISE NOTICE 'DEBUG: policiesA - %', arec.definition; END IF;
-        lastsql = arec.definition;
+        IF bDebug THEN RAISE NOTICE 'DEBUG: policiesA - %', buffer; END IF;
+        lastsql = buffer;
         IF bDebugExec THEN RAISE NOTICE 'EXEC3: %', lastsql; END IF;
         EXECUTE lastsql;
         lastsql = '';
       END IF;
 
-      -- Issue#76: Enable row security if indicated
-      -- Issue#140
-      -- SELECT c.relrowsecurity INTO abool FROM pg_class c, pg_namespace n where n.nspname = quote_ident(arec.schemaname) AND n.oid = c.relnamespace AND c.relname = quote_ident(arec.tablename) and c.relkind = 'r';
-      SELECT c.relrowsecurity INTO abool FROM pg_class c, pg_namespace n where n.nspname = arec.schemaname AND n.oid = c.relnamespace AND c.relname = quote_ident(arec.tablename) and c.relkind = 'r';
-      IF abool THEN
-        -- Issue#140
-        -- lastsql = 'ALTER TABLE ' || dest_schema || '.' || arec.tablename || ' ENABLE ROW LEVEL SECURITY;';
-        lastsql = 'ALTER TABLE ' || quote_ident(dest_schema) || '.' || arec.tablename || ' ENABLE ROW LEVEL SECURITY;';
-        IF bDDLOnly THEN
-          RAISE INFO '%', lastsql;
-          lastsql = '';
-        ELSE
-          IF bDebug THEN RAISE NOTICE 'DEBUG: policiesB - %', arec.definition; END IF;
-          IF bDebugExec THEN RAISE NOTICE 'EXEC4: %', lastsql; END IF;
-          EXECUTE lastsql;
-          lastsql = '';
-        END IF;
-      END IF;
+      -- Row-level security itself is enabled in its own section, after the rows are copied.
     END LOOP;
   ELSE
     -- handle 9.6 versions
@@ -3630,30 +3617,18 @@ BEGIN
       FROM pg_policies WHERE schemaname = quote_ident(source_schema) ORDER BY policyname
     LOOP
       cnt := cnt + 1;
+      -- Point the source schema's tables at the clone's, as above.
+      buffer := REPLACE(arec.definition, quote_ident(source_schema) || '.', quote_ident(dest_schema) || '.');
       IF bDDLOnly THEN
-        RAISE INFO '%', arec.definition;
+        RAISE INFO '%', buffer;
       ELSE
-        lastsql = arec.definition;
+        lastsql = buffer;
         IF bDebugExec THEN RAISE NOTICE 'EXEC1: %', lastsql; END IF;
         EXECUTE lastsql;
         lastsql = '';
       END IF;
 
-      -- Issue#76: Enable row security if indicated
-      SELECT c.relrowsecurity INTO abool FROM pg_class c, pg_namespace n where n.nspname = quote_ident(arec.schemaname) AND n.oid = c.relnamespace AND c.relname = quote_ident(arec.tablename) and c.relkind = 'r';
-      IF abool THEN
-        -- Issue#140
-        -- buffer = 'ALTER TABLE ' || dest_schema || '.' || arec.tablename || ' ENABLE ROW LEVEL SECURITY;';
-        buffer = 'ALTER TABLE ' || quote_ident(dest_schema) || '.' || arec.tablename || ' ENABLE ROW LEVEL SECURITY;';
-        IF bDDLOnly THEN
-          RAISE INFO '%', buffer;
-        ELSE
-          lastsql = buffer;
-          IF bDebugExec THEN RAISE NOTICE 'EXEC2: %', lastsql; END IF;
-          EXECUTE lastsql;
-          lastsql = '';
-        END IF;
-      END IF;
+      -- Row-level security itself is enabled in its own section, after the rows are copied.
     END LOOP;
   END IF;
   RAISE NOTICE '    POLICIES cloned: %', LPAD(cnt::text, 5, ' ');
@@ -4440,6 +4415,43 @@ BEGIN
          IF bDebugExec THEN RAISE NOTICE 'EXEC: %', tblelement; END IF;
          EXECUTE tblelement;
      END IF;
+  END LOOP;
+
+  -- Row-level security: enable it, and force it, on each table whose source table has it. This was done from
+  -- inside the policy loop, so a table with row-level security and no policies (which denies every row to all
+  -- but its owner) was left open; and the table was looked up by quote_ident() of its name and as relkind 'r'
+  -- only, so a table whose name needs quoting, or a partitioned table, was left open too. FORCE was never copied.
+  -- It runs after the rows are copied, so that forcing it cannot filter or refuse the copy.
+  action := 'Row Security';
+  IF bDebug THEN RAISE NOTICE 'DEBUG: Section=%',action; END IF;
+  FOR arec IN
+    SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = source_schema AND c.relkind IN ('r', 'p') AND (c.relrowsecurity OR c.relforcerowsecurity)
+    ORDER BY c.relname
+  LOOP
+    IF arec.relrowsecurity THEN
+      buffer := 'ALTER TABLE ' || quote_ident(dest_schema) || '.' || quote_ident(arec.relname) || ' ENABLE ROW LEVEL SECURITY;';
+      IF bDDLOnly THEN
+        RAISE INFO '%', buffer;
+      ELSE
+        lastsql = buffer;
+        IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+        EXECUTE lastsql;
+        lastsql = '';
+      END IF;
+    END IF;
+    IF arec.relforcerowsecurity THEN
+      buffer := 'ALTER TABLE ' || quote_ident(dest_schema) || '.' || quote_ident(arec.relname) || ' FORCE ROW LEVEL SECURITY;';
+      IF bDDLOnly THEN
+        RAISE INFO '%', buffer;
+      ELSE
+        lastsql = buffer;
+        IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+        EXECUTE lastsql;
+        lastsql = '';
+      END IF;
+    END IF;
   END LOOP;
 
   -- Issue#95 bypass if No ACL specified

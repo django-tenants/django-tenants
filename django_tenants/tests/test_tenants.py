@@ -1032,6 +1032,101 @@ class CloneSchemaTest(BaseTestCase):
         self.assertIsNotNone(row)
         self.assertIn('WHERE flag', row[0])
 
+    @staticmethod
+    def _row_security(schema):
+        """Each table's name with its ENABLE and FORCE ROW LEVEL SECURITY flags."""
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relkind IN ('r', 'p') ORDER BY 1", [schema]
+            )
+            return cursor.fetchall()
+
+    def test_clone_schema_keeps_row_level_security(self):
+        """A clone's tables have row-level security enabled, and forced, exactly where the source's do.
+
+        clone_schema() enabled it only from inside its loop over the source's policies, for a table it then
+        looked up by ``quote_ident()`` of its name and with relkind 'r'. So the clone's table was left with
+        row-level security off, and its policies not enforced, when the source table's name needs quoting,
+        when it is partitioned, or when it has row-level security on and no policies (which denies every row to
+        everyone but its owner). FORCE ROW LEVEL SECURITY was never copied.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s13')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s13.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE s13.plain (id int, owner text)')
+            cursor.execute('ALTER TABLE s13.plain ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY own ON s13.plain USING (owner = current_user)')
+
+            cursor.execute('CREATE TABLE s13."Secret" (id int, owner text)')
+            cursor.execute('ALTER TABLE s13."Secret" ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY own ON s13."Secret" USING (owner = current_user)')
+
+            cursor.execute('CREATE TABLE s13.no_policies (id int)')
+            cursor.execute('ALTER TABLE s13.no_policies ENABLE ROW LEVEL SECURITY')
+
+            cursor.execute('CREATE TABLE s13.forced (id int, owner text)')
+            cursor.execute('ALTER TABLE s13.forced ENABLE ROW LEVEL SECURITY')
+            cursor.execute('ALTER TABLE s13.forced FORCE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY own ON s13.forced USING (owner = current_user)')
+
+            cursor.execute('CREATE TABLE s13.parted (id int NOT NULL, owner text) PARTITION BY RANGE (id)')
+            cursor.execute('CREATE TABLE s13.parted_low PARTITION OF s13.parted FOR VALUES FROM (0) TO (100)')
+            cursor.execute('ALTER TABLE s13.parted ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY own ON s13.parted USING (owner = current_user)')
+
+            cursor.execute("INSERT INTO s13.forced VALUES (1, current_user)")
+
+        CloneSchema().clone_schema(base_schema_name='s13', new_schema_name='d13')
+
+        expected = [('Secret', True, False), ('forced', True, True), ('no_policies', True, False),
+                    ('parted', True, False), ('parted_low', False, False), ('plain', True, False)]
+        tables = [table for table, _, _ in expected]
+        self.assertEqual([row for row in self._row_security('s13') if row[0] in tables], expected)
+        self.assertEqual([row for row in self._row_security('d13') if row[0] in tables], expected)
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT id FROM d13.forced')
+            self.assertEqual(cursor.fetchall(), [(1,)])
+
+    def test_clone_schema_policies_refer_to_the_clone_tables(self):
+        """A cloned policy that reads another table reads the clone's table, not the source's.
+
+        clone_schema() built CREATE POLICY from pg_policies.qual, deparsed while the search path was the source
+        schema, so a table of the source schema came out unqualified, and resolved to the source schema again
+        when the policy was created: the clone's rows were filtered by the source tenant's data.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s14')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s14.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE s14.members (name text)')
+            cursor.execute('CREATE TABLE s14.docs (id int, owner text)')
+            cursor.execute('ALTER TABLE s14.docs ENABLE ROW LEVEL SECURITY')
+            cursor.execute(
+                'CREATE POLICY members_only ON s14.docs USING (owner IN (SELECT name FROM s14.members)) '
+                'WITH CHECK (owner IN (SELECT name FROM s14.members))'
+            )
+
+        CloneSchema().clone_schema(base_schema_name='s14', new_schema_name='d14')
+
+        connection.set_schema_to_public()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid) "
+                "FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = 'd14' AND c.relname = 'docs'"
+            )
+            using, check = cursor.fetchone()
+        for expression in (using, check):
+            self.assertIn('d14.members', expression)
+            self.assertNotIn('s14.', expression)
+
     def test_clone_schema_keeps_unique_constraint_names(self):
         """A clone's unique constraints carry their source's names.
 
