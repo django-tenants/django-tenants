@@ -3267,6 +3267,37 @@ BEGIN
       RAISE NOTICE '   FUNCTIONS cloned: %', LPAD(cnt::text, 5, ' ');
     END IF;
 
+    -- A routine pinned to the source schema with SET search_path keeps that setting when cloned, so the clone's
+    -- routine, and every view, default and policy using it, would read the source tenant's tables. Pin it to the
+    -- clone instead, keeping the path's other schemas in order. Each element is stored quoted as quote_ident()
+    -- quotes it. With an empty search_path the signature comes out fully qualified, naming just this routine.
+    PERFORM set_config('search_path', '', true);
+    FOR arec IN
+        SELECT p.oid::regprocedure::text AS signature,
+               (SELECT string_agg(CASE WHEN btrim(m.elem[1]) = quote_ident(source_schema)
+                                       THEN quote_ident(dest_schema) ELSE btrim(m.elem[1]) END, ', ' ORDER BY m.n)
+                FROM regexp_matches(substr(cfg.setting, 13), '"(?:[^"]|"")*"|[^,\s][^,]*', 'g') WITH ORDINALITY AS m(elem, n)) AS new_path
+        FROM pg_proc p, unnest(p.proconfig) AS cfg(setting)
+        WHERE p.pronamespace = CASE WHEN bDDLOnly THEN src_oid
+                                    ELSE (SELECT dn.oid FROM pg_namespace dn WHERE dn.nspname = dest_schema) END
+          AND cfg.setting LIKE 'search\_path=%'
+          AND EXISTS (SELECT FROM regexp_matches(substr(cfg.setting, 13), '"(?:[^"]|"")*"|[^,\s][^,]*', 'g') AS s(elem)
+                      WHERE btrim(s.elem[1]) = quote_ident(source_schema))
+    LOOP
+      IF bDDLOnly AND left(arec.signature, length(quote_ident(source_schema)) + 1) = quote_ident(source_schema) || '.' THEN
+        arec.signature := quote_ident(dest_schema) || substr(arec.signature, length(quote_ident(source_schema)) + 1);
+      END IF;
+      lastsql = 'ALTER ' || CASE WHEN is_prokind THEN 'ROUTINE ' ELSE 'FUNCTION ' END || arec.signature
+                || ' SET search_path TO ' || arec.new_path;
+      IF bDDLOnly THEN
+        RAISE INFO '%;', lastsql;
+      ELSE
+        IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+        EXECUTE lastsql;
+      END IF;
+      lastsql = '';
+    END LOOP;
+
   -- Create views
   action := 'Views';
   rc = 29;
@@ -3330,12 +3361,15 @@ BEGIN
          AND d.deptype IN ('n', 'i')
          AND v.oid <> views.viewname
     )
-    SELECT tablename, viewname, owner, format('CREATE OR REPLACE%s VIEW %s AS%s',
+    -- pg_get_viewdef() leaves out the view's options, and without security_invoker or security_barrier the
+    -- clone's view would stop applying the reader's row-level security, so carry them over with WITH (...).
+    SELECT tablename, viewname, owner, format('CREATE OR REPLACE%s VIEW %s%s AS%s',
                   CASE WHEN is_materialized
                        THEN ' MATERIALIZED'
                        ELSE ''
                   END,
                   viewname,
+                  COALESCE(' WITH (' || array_to_string((SELECT vc.reloptions FROM pg_class vc WHERE vc.oid = viewname), ', ') || ')', ''),
                   pg_get_viewdef(viewname))
     FROM views
     -- Issue#140

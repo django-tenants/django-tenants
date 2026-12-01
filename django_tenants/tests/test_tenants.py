@@ -1202,6 +1202,81 @@ class CloneSchemaTest(BaseTestCase):
             CloneSchema().clone_schema(base_schema_name='s16-hyphen', new_schema_name='d16')
         self.assertFalse(schema_exists('d16'))
 
+    def test_clone_schema_functions_search_the_clone_not_the_source(self):
+        """A function pinned to the source schema with SET search_path is pinned to the clone instead.
+
+        Otherwise the clone's function, and every view, default or policy using it, reads the source tenant's
+        tables. Other schemas in the path are kept, in order, and schema names that need quoting work. A routine
+        hardened with an empty search_path is left alone.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s18-hyphen')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s18-hyphen.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE "s18-hyphen".notes (body text)')
+            cursor.execute("INSERT INTO \"s18-hyphen\".notes VALUES ('source secret')")
+            cursor.execute('CREATE FUNCTION "s18-hyphen".all_notes() RETURNS SETOF text LANGUAGE sql '
+                           'SET search_path = "s18-hyphen", public AS $$ SELECT body FROM notes $$')
+            cursor.execute('CREATE FUNCTION "s18-hyphen".note_count(n int) RETURNS bigint LANGUAGE plpgsql '
+                           'SET search_path = pg_catalog, "s18-hyphen" '
+                           'AS $$ BEGIN RETURN (SELECT count(*) + n FROM notes); END $$')
+            cursor.execute('CREATE PROCEDURE "s18-hyphen".add_note(b text) LANGUAGE sql '
+                           'SET search_path = "s18-hyphen" AS $$ INSERT INTO notes VALUES (b) $$')
+            cursor.execute('CREATE FUNCTION "s18-hyphen".hardened() RETURNS int LANGUAGE sql '
+                           "SET search_path = '' AS $$ SELECT 1 $$")
+
+        CloneSchema().clone_schema(base_schema_name='s18-hyphen', new_schema_name='d18')
+
+        with connection.cursor() as cursor:
+            cursor.execute("""SELECT p.proname, p.proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                              WHERE n.nspname = 'd18' ORDER BY p.proname""")
+            self.assertEqual(cursor.fetchall(), [
+                ('add_note', ['search_path=d18']),
+                ('all_notes', ['search_path=d18, public']),
+                ('hardened', ['search_path=""']),
+                ('note_count', ['search_path=pg_catalog, d18']),
+            ])
+            cursor.execute("INSERT INTO \"s18-hyphen\".notes VALUES ('added to the source after the clone')")
+            cursor.execute('SELECT * FROM d18.all_notes()')
+            self.assertEqual(cursor.fetchall(), [('source secret',)])
+            cursor.execute("CALL d18.add_note('clone note')")
+            cursor.execute('SELECT * FROM d18.notes ORDER BY body')
+            self.assertEqual(cursor.fetchall(), [('clone note',), ('source secret',)])
+            cursor.execute('SELECT count(*) FROM "s18-hyphen".notes')
+            self.assertEqual(cursor.fetchone(), (2,))
+
+    def test_clone_schema_views_keep_their_security_options(self):
+        """Views keep security_invoker, security_barrier and check_option.
+
+        Without security_invoker a view checks row-level security as its owner, usually a superuser or the table
+        owner, so it would show every row.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s19')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s19.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE s19.docs (id int, owner text)')
+            cursor.execute('CREATE VIEW s19.invoker WITH (security_invoker = true) AS SELECT * FROM s19.docs')
+            cursor.execute('CREATE VIEW s19.barrier WITH (security_barrier) AS SELECT * FROM s19.docs')
+            cursor.execute('CREATE VIEW s19.checked AS SELECT * FROM s19.docs WHERE id > 0 WITH LOCAL CHECK OPTION')
+            cursor.execute('CREATE VIEW s19.plain AS SELECT * FROM s19.docs')
+
+        CloneSchema().clone_schema(base_schema_name='s19', new_schema_name='d19')
+
+        with connection.cursor() as cursor:
+            cursor.execute("""SELECT c.relname, c.reloptions FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                              WHERE n.nspname = 'd19' AND c.relkind = 'v' ORDER BY c.relname""")
+            self.assertEqual(cursor.fetchall(), [
+                ('barrier', ['security_barrier=true']),
+                ('checked', ['check_option=local']),
+                ('invoker', ['security_invoker=true']),
+                ('plain', None),
+            ])
+
     def test_clone_schema_policies_when_the_clone_name_ends_with_the_source_name(self):
         """A clone named like its source with a prefix (``demo15`` to ``mydemo15``) gets its policies.
 
