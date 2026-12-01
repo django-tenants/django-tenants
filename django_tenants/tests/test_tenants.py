@@ -1092,13 +1092,38 @@ class CloneSchemaTest(BaseTestCase):
             cursor.execute('SELECT id FROM d13.forced')
             self.assertEqual(cursor.fetchall(), [(1,)])
 
-    def test_clone_schema_policies_refer_to_the_clone_tables(self):
-        """A cloned policy that reads another table reads the clone's table, not the source's.
+    @staticmethod
+    def _policies(schema, table):
+        """Each policy's name, roles, USING and WITH CHECK, read with the search path at public."""
+        connection.set_schema_to_public()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT p.polname, ARRAY(SELECT rolname::text FROM pg_roles WHERE oid = ANY (p.polroles) ORDER BY 1), "
+                "pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid) "
+                "FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relname = %s ORDER BY 1", [schema, table]
+            )
+            return cursor.fetchall()
 
-        clone_schema() built CREATE POLICY from pg_policies.qual, deparsed while the search path was the source
-        schema, so a table of the source schema came out unqualified, and resolved to the source schema again
-        when the policy was created: the clone's rows were filtered by the source tenant's data.
+    @staticmethod
+    def _drop_policy_role(role):
+        connection.set_schema_to_public()
+        with connection.cursor() as cursor:
+            cursor.execute('DROP OWNED BY "%s"' % role)
+            cursor.execute('DROP ROLE IF EXISTS "%s"' % role)
+
+    def test_clone_schema_policies_refer_to_the_clone_tables(self):
+        """A cloned policy reads the clone's tables, keeps its text and roles, and applies to the clone's table.
+
+        clone_schema() built CREATE POLICY from pg_policies with the search path empty, so a table of the source
+        schema the policy reads came out as ``s14.members`` and the clone's rows were filtered by the source
+        tenant's data. Its role list was not quoted, so a mixed-case role folded to another role's name.
         """
+        role = 'Rls_Mixed'
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE ROLE "%s"' % role)
+        self.addCleanup(self._drop_policy_role, role)
+
         Client = get_tenant_model()
         tenant = Client(schema_name='s14')
         tenant.save()
@@ -1109,23 +1134,42 @@ class CloneSchemaTest(BaseTestCase):
             cursor.execute('CREATE TABLE s14.docs (id int, owner text)')
             cursor.execute('ALTER TABLE s14.docs ENABLE ROW LEVEL SECURITY')
             cursor.execute(
-                'CREATE POLICY members_only ON s14.docs USING (owner IN (SELECT name FROM s14.members)) '
-                'WITH CHECK (owner IN (SELECT name FROM s14.members))'
+                'CREATE POLICY members_only ON s14.docs TO "%s" '
+                "USING (owner IN (SELECT name FROM s14.members) AND owner <> 's14.secret') "
+                'WITH CHECK (owner IN (SELECT name FROM s14.members))' % role
             )
 
         CloneSchema().clone_schema(base_schema_name='s14', new_schema_name='d14')
 
-        connection.set_schema_to_public()
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid) "
-                "FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE n.nspname = 'd14' AND c.relname = 'docs'"
-            )
-            using, check = cursor.fetchone()
+        [(name, roles, using, check)] = self._policies('d14', 'docs')
+        self.assertEqual((name, roles), ('members_only', [role]))
         for expression in (using, check):
             self.assertIn('d14.members', expression)
-            self.assertNotIn('s14.', expression)
+            self.assertNotIn('s14.members', expression)
+        self.assertIn("'s14.secret'", using)
+
+    def test_clone_schema_policies_when_the_clone_name_ends_with_the_source_name(self):
+        """A clone named like its source with a prefix (``demo15`` to ``mydemo15``) gets its policies.
+
+        Rewriting the source schema's name in the CREATE POLICY text would also rewrite the clone's own name in it.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='demo15')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='demo15.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE demo15.members (name text)')
+            cursor.execute('CREATE TABLE demo15.docs (id int, owner text)')
+            cursor.execute('ALTER TABLE demo15.docs ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY members_only ON demo15.docs USING (owner IN (SELECT name FROM demo15.members))')
+
+        CloneSchema().clone_schema(base_schema_name='demo15', new_schema_name='mydemo15')
+
+        [(name, _, using, _)] = self._policies('mydemo15', 'docs')
+        self.assertEqual(name, 'members_only')
+        self.assertIn('mydemo15.members', using)
+        self.assertNotIn(' demo15.members', using)
 
     def test_clone_schema_keeps_unique_constraint_names(self):
         """A clone's unique constraints carry their source's names.

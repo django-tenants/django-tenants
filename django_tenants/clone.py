@@ -1167,6 +1167,7 @@ DECLARE
   sq_server_version_num integer;
   bWindows         boolean;
   arec             RECORD;
+  policydefs       text[];
   cntables         integer;
   cnt              integer;
   cnt1             integer;
@@ -3569,68 +3570,52 @@ BEGIN
   rc = 33;
   IF bDebug THEN RAISE NOTICE 'DEBUG: Section=%',action; END IF;
   cnt := 0;
+  -- A policy is read with the search path set to the source schema, so pg_policies leaves that schema's tables,
+  -- functions and types unqualified and qualifies every other schema's; it is then created with the search path
+  -- set to the clone's, so those names resolve to the clone's own. Read with an empty search path, as before, it
+  -- named the source schema's tables, and the clone's policy filtered its rows by the source tenant's data.
+  -- Rewriting the text instead (as views and rules do) would also hit the ON clause, string literals and any
+  -- schema whose name merely ends with the source's.
+  -- Role names are quoted: a mixed-case role would otherwise fold to another role's name.
   -- #106 Handle 9.6 which doesn't have "permissive"
+  PERFORM set_config('search_path', quote_ident(source_schema), true);
   IF sq_server_version_num > 90624 THEN
-    FOR arec IN
-      -- Issue#78 FIX: handle case-sensitive names with quote_ident() on policy, tablename
-      -- Issue#113 FIX: quote_ident() the policy name and handle case where qual is null (INSERT policies)
-      -- SELECT schemaname as schemaname, tablename as tablename, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' AS ' || permissive || ' FOR ' || cmd || ' TO '
-      -- ||  array_to_string(roles, ',', '*') || ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' ) || ')'
-      -- || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
-      -- FROM pg_policies WHERE schemaname = quote_ident(source_schema) ORDER BY policyname
-      SELECT schemaname as schemaname, tablename as tablename, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' AS ' || permissive || ' FOR ' || cmd || ' TO '
-      ||  array_to_string(roles, ',', '*') || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
+    SELECT COALESCE(array_agg(definition ORDER BY tablename, policyname), ARRAY[]::text[]) INTO policydefs FROM (
+      SELECT tablename, policyname, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' AS ' || permissive || ' FOR ' || cmd || ' TO '
+      || (SELECT string_agg(quote_ident(polrole), ',') FROM unnest(roles) AS polroles(polrole)) || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
       || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
-      -- Issue#140
-      -- FROM pg_policies WHERE schemaname = quote_ident(source_schema) ORDER BY policyname
-      FROM pg_policies WHERE schemaname = source_schema ORDER BY policyname
-    LOOP
-      cnt := cnt + 1;
-      -- The search path is empty here, so pg_policies qualifies every table and function a policy reads with its
-      -- schema. Point the source schema's at the clone's, as for views and rules; otherwise the clone's policy
-      -- would filter its rows by the source tenant's data.
-      buffer := REPLACE(arec.definition, quote_ident(source_schema) || '.', quote_ident(dest_schema) || '.');
-      IF bDDLOnly THEN
-        RAISE INFO '%', buffer;
-      ELSE
-        IF bDebug THEN RAISE NOTICE 'DEBUG: policiesA - %', buffer; END IF;
-        lastsql = buffer;
-        IF bDebugExec THEN RAISE NOTICE 'EXEC3: %', lastsql; END IF;
-        EXECUTE lastsql;
-        lastsql = '';
-      END IF;
-
-      -- Row-level security itself is enabled in its own section, after the rows are copied.
-    END LOOP;
+      FROM pg_policies WHERE schemaname = source_schema) defs;
   ELSE
     -- handle 9.6 versions
-    FOR arec IN
-      -- Issue#78 FIX: handle case-sensitive names with quote_ident() on policy, tablename
-      -- Issue#113 FIX: quote_ident() the policy name and handle case where qual is null (INSERT policies)
-      -- SELECT schemaname as schemaname, tablename as tablename, 'CREATE POLICY ' || policyname || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' FOR ' || cmd || ' TO '
-      -- ||  array_to_string(roles, ',', '*') || ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' ) || ')'
-      -- || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
-      -- FROM pg_policies WHERE schemaname = quote_ident(source_schema) ORDER BY policyname
-      SELECT schemaname as schemaname, tablename as tablename, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' FOR ' || cmd || ' TO '
-      ||  array_to_string(roles, ',', '*') || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
+    SELECT COALESCE(array_agg(definition ORDER BY tablename, policyname), ARRAY[]::text[]) INTO policydefs FROM (
+      SELECT tablename, policyname, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' FOR ' || cmd || ' TO '
+      || (SELECT string_agg(quote_ident(polrole), ',') FROM unnest(roles) AS polroles(polrole)) || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
       || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
-      FROM pg_policies WHERE schemaname = quote_ident(source_schema) ORDER BY policyname
-    LOOP
-      cnt := cnt + 1;
-      -- Point the source schema's tables at the clone's, as above.
-      buffer := REPLACE(arec.definition, quote_ident(source_schema) || '.', quote_ident(dest_schema) || '.');
-      IF bDDLOnly THEN
-        RAISE INFO '%', buffer;
-      ELSE
-        lastsql = buffer;
-        IF bDebugExec THEN RAISE NOTICE 'EXEC1: %', lastsql; END IF;
-        EXECUTE lastsql;
-        lastsql = '';
-      END IF;
-
-      -- Row-level security itself is enabled in its own section, after the rows are copied.
-    END LOOP;
+      FROM pg_policies WHERE schemaname = source_schema) defs;
   END IF;
+
+  PERFORM set_config('search_path', quote_ident(dest_schema), true);
+  IF bDDLOnly AND array_length(policydefs, 1) > 0 THEN
+    RAISE INFO 'set search_path = %;', quote_ident(dest_schema);
+  END IF;
+  FOREACH buffer IN ARRAY policydefs
+  LOOP
+    cnt := cnt + 1;
+    IF bDDLOnly THEN
+      RAISE INFO '%', buffer;
+    ELSE
+      IF bDebug THEN RAISE NOTICE 'DEBUG: policies - %', buffer; END IF;
+      lastsql = buffer;
+      IF bDebugExec THEN RAISE NOTICE 'EXEC3: %', lastsql; END IF;
+      EXECUTE lastsql;
+      lastsql = '';
+    END IF;
+  END LOOP;
+  -- Row-level security itself is enabled in its own section, after the rows are copied.
+  IF bDDLOnly AND array_length(policydefs, 1) > 0 THEN
+    RAISE INFO 'set search_path = public, %;', quote_ident(dest_schema);
+  END IF;
+  PERFORM set_config('search_path', '', true);
   RAISE NOTICE '    POLICIES cloned: %', LPAD(cnt::text, 5, ' ');
 
 
