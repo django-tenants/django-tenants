@@ -1139,6 +1139,7 @@ class CloneSchemaTest(BaseTestCase):
                 "USING (owner IN (SELECT name FROM s14.members) AND owner <> 's14.secret') "
                 'WITH CHECK (owner IN (SELECT name FROM s14.members))' % role
             )
+            cursor.execute("COMMENT ON POLICY members_only ON s14.docs IS 'members see their own'")
 
         CloneSchema().clone_schema(base_schema_name='s14', new_schema_name='d14')
 
@@ -1148,6 +1149,12 @@ class CloneSchemaTest(BaseTestCase):
             self.assertIn('d14.members', expression)
             self.assertNotIn('s14.members', expression)
         self.assertIn("'s14.secret'", using)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT obj_description(p.oid, 'pg_policy') FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'd14' AND c.relname = 'docs'"
+            )
+            self.assertEqual(cursor.fetchone()[0], 'members see their own')
 
     def test_clone_schema_policy_that_reads_a_materialized_view(self):
         """A policy reading a materialized view is cloned, reading the clone's materialized view.
@@ -1178,20 +1185,21 @@ class CloneSchemaTest(BaseTestCase):
 
         A source table named like a catalogue relation is hidden by pg_catalog when the policy is read, so it
         comes out qualified with the source schema and the clone's policy would read the source tenant's table.
+        The source schema's name needs quoting: pg_identify_object() returns schema names quoted.
         """
         Client = get_tenant_model()
-        tenant = Client(schema_name='s16')
+        tenant = Client(schema_name='s16-hyphen')
         tenant.save()
-        get_tenant_domain_model()(tenant=tenant, domain='s16.test.com').save()
+        get_tenant_domain_model()(tenant=tenant, domain='s16-hyphen.test.com').save()
 
         with connection.cursor() as cursor:
-            cursor.execute('CREATE TABLE s16.pg_class (name text)')
-            cursor.execute('CREATE TABLE s16.docs (id int, owner text)')
-            cursor.execute('ALTER TABLE s16.docs ENABLE ROW LEVEL SECURITY')
-            cursor.execute('CREATE POLICY members_only ON s16.docs USING (owner IN (SELECT name FROM s16.pg_class))')
+            cursor.execute('CREATE TABLE "s16-hyphen".pg_class (name text)')
+            cursor.execute('CREATE TABLE "s16-hyphen".docs (id int, owner text)')
+            cursor.execute('ALTER TABLE "s16-hyphen".docs ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY members_only ON "s16-hyphen".docs USING (owner IN (SELECT name FROM "s16-hyphen".pg_class))')
 
         with self.assertRaisesMessage(Exception, 'still refer to objects in source schema'):
-            CloneSchema().clone_schema(base_schema_name='s16', new_schema_name='d16')
+            CloneSchema().clone_schema(base_schema_name='s16-hyphen', new_schema_name='d16')
         self.assertFalse(schema_exists('d16'))
 
     def test_clone_schema_policies_when_the_clone_name_ends_with_the_source_name(self):

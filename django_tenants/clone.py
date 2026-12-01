@@ -3679,18 +3679,7 @@ BEGIN
     -- WHERE n.nspname = quote_ident(source_schema)
     WHERE n.nspname = source_schema
     UNION
-    -- Issue#140
-    -- SELECT 'COMMENT ON POLICY ' || p1.policyname || ' ON ' || dest_schema || '.' || p1.tablename ||
-    SELECT 'COMMENT ON POLICY ' || p1.policyname || ' ON ' || quote_ident(dest_schema) || '.' || p1.tablename ||
-    -- Issue#74 Fix
-    -- ' IS ''' || d.description || ''';' as ddl
-    ' IS '   || quote_literal(d.description) || ';' as ddl
-    FROM pg_policies p1, pg_policy p2, pg_class c, pg_namespace n, pg_description d
-    WHERE p1.schemaname = n.nspname AND p1.tablename = c.relname AND n.oid = c.relnamespace
-      -- Issue#140
-      -- AND c.relkind in ('r','p') AND p1.policyname = p2.polname AND d.objoid = p2.oid AND p1.schemaname = quote_ident(source_schema)
-      AND c.relkind in ('r','p') AND p1.policyname = p2.polname AND d.objoid = p2.oid AND p1.schemaname = source_schema
-    UNION
+    -- Policy comments are copied with the policies, which are created after the rows.
     -- Issue#140
     -- SELECT 'COMMENT ON DOMAIN ' || dest_schema || '.' || t.typname ||
     SELECT 'COMMENT ON DOMAIN ' || quote_ident(dest_schema) || '.' || t.typname ||
@@ -3757,14 +3746,7 @@ BEGIN
     JOIN pg_description d ON (d.objoid = p.oid)
     WHERE n.nspname = quote_ident(source_schema)
     UNION
-    SELECT 'COMMENT ON POLICY ' || p1.policyname || ' ON ' || dest_schema || '.' || p1.tablename ||
-    -- Issue#74 Fix
-    -- ' IS ''' || d.description || ''';' as ddl
-    ' IS '   || quote_literal(d.description) || ';' as ddl
-    FROM pg_policies p1, pg_policy p2, pg_class c, pg_namespace n, pg_description d
-    WHERE p1.schemaname = n.nspname AND p1.tablename = c.relname AND n.oid = c.relnamespace
-      AND c.relkind in ('r','p') AND p1.policyname = p2.polname AND d.objoid = p2.oid AND p1.schemaname = quote_ident(source_schema)
-    UNION
+    -- Policy comments are copied with the policies, which are created after the rows.
     SELECT 'COMMENT ON DOMAIN ' || dest_schema || '.' || t.typname ||
     -- Issue#74 Fix
     -- ' IS ''' || d.description || ''';' as ddl
@@ -4419,12 +4401,33 @@ BEGIN
     JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
     JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_policy'::regclass AND d.objid = p.oid
     -- pg_identify_object() names the schema of any schema-scoped object: relation, function, type, operator,
-    -- collation, text search configuration and the rest.
-    WHERE tn.nspname = dest_schema AND (pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0)).schema = source_schema;
+    -- collation, text search configuration and the rest. It returns the name quoted where it needs to be.
+    WHERE tn.nspname = dest_schema AND (pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0)).schema = quote_ident(source_schema);
     IF buffer IS NOT NULL THEN
       RAISE EXCEPTION 'Cloned policies % still refer to objects in source schema %; refusing to finish the clone.', buffer, quote_ident(source_schema);
     END IF;
   END IF;
+
+  -- Policy comments, now that the policies exist.
+  FOR buffer IN
+    SELECT 'COMMENT ON POLICY ' || quote_ident(p.polname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(c.relname)
+           || ' IS ' || quote_literal(d.description) || ';'
+    FROM pg_catalog.pg_policy p
+    JOIN pg_catalog.pg_class c ON c.oid = p.polrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_catalog.pg_description d ON d.classoid = 'pg_catalog.pg_policy'::regclass AND d.objoid = p.oid AND d.objsubid = 0
+    WHERE n.nspname = source_schema
+    ORDER BY c.relname, p.polname
+  LOOP
+    IF bDDLOnly THEN
+      RAISE INFO '%', buffer;
+    ELSE
+      lastsql = buffer;
+      IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+      EXECUTE lastsql;
+      lastsql = '';
+    END IF;
+  END LOOP;
 
   -- Row-level security itself is enabled in its own section, after the rows are copied.
   IF bDDLOnly AND array_length(policydefs, 1) > 0 THEN
