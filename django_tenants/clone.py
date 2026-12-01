@@ -3564,80 +3564,7 @@ BEGIN
   RAISE NOTICE '    RULES    cloned: %', LPAD(cnt::text, 5, ' ');
 
 
-  -- MV: Create Policies
-  -- Fixes Issue#66 Implement Security policies for RLS
-  action := 'Policies';
-  rc = 33;
-  IF bDebug THEN RAISE NOTICE 'DEBUG: Section=%',action; END IF;
-  cnt := 0;
-  -- A policy is read with the search path set to the source schema, so pg_policies leaves that schema's tables,
-  -- functions and types unqualified and qualifies every other schema's; it is then created with the search path
-  -- set to the clone's, so those names resolve to the clone's own. Read with an empty search path, as before, it
-  -- named the source schema's tables, and the clone's policy filtered its rows by the source tenant's data.
-  -- Rewriting the text instead (as views and rules do) would also hit the ON clause, string literals and any
-  -- schema whose name merely ends with the source's.
-  -- Role names are quoted: a mixed-case role would otherwise fold to another role's name.
-  -- #106 Handle 9.6 which doesn't have "permissive"
-  PERFORM set_config('search_path', quote_ident(source_schema), true);
-  IF sq_server_version_num > 90624 THEN
-    SELECT COALESCE(array_agg(definition ORDER BY tablename, policyname), ARRAY[]::text[]) INTO policydefs FROM (
-      SELECT tablename, policyname, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' AS ' || permissive || ' FOR ' || cmd || ' TO '
-      || (SELECT string_agg(quote_ident(polrole), ',') FROM unnest(roles) AS polroles(polrole)) || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
-      || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
-      FROM pg_policies WHERE schemaname = source_schema) defs;
-  ELSE
-    -- handle 9.6 versions
-    SELECT COALESCE(array_agg(definition ORDER BY tablename, policyname), ARRAY[]::text[]) INTO policydefs FROM (
-      SELECT tablename, policyname, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' FOR ' || cmd || ' TO '
-      || (SELECT string_agg(quote_ident(polrole), ',') FROM unnest(roles) AS polroles(polrole)) || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
-      || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
-      FROM pg_policies WHERE schemaname = source_schema) defs;
-  END IF;
-
-  PERFORM set_config('search_path', quote_ident(dest_schema), true);
-  IF bDDLOnly AND array_length(policydefs, 1) > 0 THEN
-    RAISE INFO 'set search_path = %;', quote_ident(dest_schema);
-  END IF;
-  FOREACH buffer IN ARRAY policydefs
-  LOOP
-    cnt := cnt + 1;
-    IF bDDLOnly THEN
-      RAISE INFO '%', buffer;
-    ELSE
-      IF bDebug THEN RAISE NOTICE 'DEBUG: policies - %', buffer; END IF;
-      lastsql = buffer;
-      IF bDebugExec THEN RAISE NOTICE 'EXEC3: %', lastsql; END IF;
-      EXECUTE lastsql;
-      lastsql = '';
-    END IF;
-  END LOOP;
-  -- A source object that pg_catalog or a temporary table hides from the search path above (a source table
-  -- named pg_class, a source function with a built-in's name and arguments) is read qualified with the source
-  -- schema, and so would stay the source's in the clone. Refuse to finish a clone whose policies still depend on
-  -- anything in the source schema, rather than leave one filtering its rows by another tenant's data.
-  IF NOT bDDLOnly THEN
-    SELECT string_agg(DISTINCT quote_ident(t.relname) || '.' || quote_ident(p.polname), ', ') INTO buffer
-    FROM pg_catalog.pg_policy p
-    JOIN pg_catalog.pg_class t ON t.oid = p.polrelid
-    JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
-    JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_policy'::regclass AND d.objid = p.oid
-    WHERE tn.nspname = dest_schema AND (
-         (d.refclassid = 'pg_catalog.pg_class'::regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_class o JOIN pg_catalog.pg_namespace onn ON onn.oid = o.relnamespace WHERE o.oid = d.refobjid AND onn.nspname = source_schema))
-      OR (d.refclassid = 'pg_catalog.pg_proc'::regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc o JOIN pg_catalog.pg_namespace onn ON onn.oid = o.pronamespace WHERE o.oid = d.refobjid AND onn.nspname = source_schema))
-      OR (d.refclassid = 'pg_catalog.pg_type'::regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_type o JOIN pg_catalog.pg_namespace onn ON onn.oid = o.typnamespace WHERE o.oid = d.refobjid AND onn.nspname = source_schema))
-      OR (d.refclassid = 'pg_catalog.pg_operator'::regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace onn ON onn.oid = o.oprnamespace WHERE o.oid = d.refobjid AND onn.nspname = source_schema))
-    );
-    IF buffer IS NOT NULL THEN
-      RAISE EXCEPTION 'Cloned policies % still refer to objects in source schema %; refusing to finish the clone.', buffer, quote_ident(source_schema);
-    END IF;
-  END IF;
-
-  -- Row-level security itself is enabled in its own section, after the rows are copied.
-  IF bDDLOnly AND array_length(policydefs, 1) > 0 THEN
-    RAISE INFO 'set search_path = public, %;', quote_ident(dest_schema);
-  END IF;
-  PERFORM set_config('search_path', '', true);
-  RAISE NOTICE '    POLICIES cloned: %', LPAD(cnt::text, 5, ' ');
+  -- Policies are created after the rows are copied, with row-level security: see 'Policies' below.
 
 
   -- MJV Fixed #62 for comments (PASS 1)
@@ -4422,6 +4349,89 @@ BEGIN
          EXECUTE tblelement;
      END IF;
   END LOOP;
+
+  -- MV: Create Policies
+  -- They are created after the rows are copied: in DATA mode the materialized views a policy may read do not
+  -- exist until then.
+  -- Fixes Issue#66 Implement Security policies for RLS
+  action := 'Policies';
+  rc = 33;
+  IF bDebug THEN RAISE NOTICE 'DEBUG: Section=%',action; END IF;
+  cnt := 0;
+  -- A policy is read with the search path set to the source schema, so pg_policies leaves that schema's tables,
+  -- functions and types unqualified and qualifies every other schema's; it is then created with the search path
+  -- set to the clone's, so those names resolve to the clone's own. Read with an empty search path, as before, it
+  -- named the source schema's tables, and the clone's policy filtered its rows by the source tenant's data.
+  -- Rewriting the text instead (as views and rules do) would also hit the ON clause, string literals and any
+  -- schema whose name merely ends with the source's.
+  -- Role names are quoted: a mixed-case role would otherwise fold to another role's name.
+  -- #106 Handle 9.6 which doesn't have "permissive"
+  v_dummy := current_setting('search_path');
+  PERFORM set_config('search_path', quote_ident(source_schema), true);
+  IF sq_server_version_num > 90624 THEN
+    SELECT COALESCE(array_agg(definition ORDER BY tablename, policyname), ARRAY[]::text[]) INTO policydefs FROM (
+      SELECT tablename, policyname, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' AS ' || permissive || ' FOR ' || cmd || ' TO '
+      || (SELECT string_agg(quote_ident(polrole), ',') FROM unnest(roles) AS polroles(polrole)) || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
+      || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
+      FROM pg_policies WHERE schemaname = source_schema) defs;
+  ELSE
+    -- handle 9.6 versions
+    SELECT COALESCE(array_agg(definition ORDER BY tablename, policyname), ARRAY[]::text[]) INTO policydefs FROM (
+      SELECT tablename, policyname, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' FOR ' || cmd || ' TO '
+      || (SELECT string_agg(quote_ident(polrole), ',') FROM unnest(roles) AS polroles(polrole)) || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
+      || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
+      FROM pg_policies WHERE schemaname = source_schema) defs;
+  END IF;
+
+  PERFORM set_config('search_path', quote_ident(dest_schema), true);
+  IF bDDLOnly AND array_length(policydefs, 1) > 0 THEN
+    RAISE INFO 'set search_path = %;', quote_ident(dest_schema);
+  END IF;
+  FOREACH buffer IN ARRAY policydefs
+  LOOP
+    cnt := cnt + 1;
+    IF bDDLOnly THEN
+      RAISE INFO '%', buffer;
+    ELSE
+      IF bDebug THEN RAISE NOTICE 'DEBUG: policies - %', buffer; END IF;
+      lastsql = buffer;
+      IF bDebugExec THEN RAISE NOTICE 'EXEC3: %', lastsql; END IF;
+      EXECUTE lastsql;
+      lastsql = '';
+    END IF;
+  END LOOP;
+  -- A source object that pg_catalog or a temporary table hides from the search path above (a source table
+  -- named pg_class, a source function with a built-in's name and arguments) is read qualified with the source
+  -- schema, and so would stay the source's in the clone. Refuse to finish a clone whose policies still depend on
+  -- anything in the source schema, rather than leave one filtering its rows by another tenant's data.
+  IF bDDLOnly THEN
+    -- Nothing is created, so the dependency check below cannot run: warn on the text instead.
+    FOREACH buffer IN ARRAY policydefs
+    LOOP
+      IF POSITION(quote_ident(source_schema) || '.' IN buffer) > 0 THEN
+        RAISE WARNING 'This policy may still refer to source schema %: %', quote_ident(source_schema), buffer;
+      END IF;
+    END LOOP;
+  ELSE
+    SELECT string_agg(DISTINCT quote_ident(t.relname) || '.' || quote_ident(p.polname), ', ') INTO buffer
+    FROM pg_catalog.pg_policy p
+    JOIN pg_catalog.pg_class t ON t.oid = p.polrelid
+    JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
+    JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_policy'::regclass AND d.objid = p.oid
+    -- pg_identify_object() names the schema of any schema-scoped object: relation, function, type, operator,
+    -- collation, text search configuration and the rest.
+    WHERE tn.nspname = dest_schema AND (pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0)).schema = source_schema;
+    IF buffer IS NOT NULL THEN
+      RAISE EXCEPTION 'Cloned policies % still refer to objects in source schema %; refusing to finish the clone.', buffer, quote_ident(source_schema);
+    END IF;
+  END IF;
+
+  -- Row-level security itself is enabled in its own section, after the rows are copied.
+  IF bDDLOnly AND array_length(policydefs, 1) > 0 THEN
+    RAISE INFO 'set search_path = public, %;', quote_ident(dest_schema);
+  END IF;
+  PERFORM set_config('search_path', v_dummy, true);
+  RAISE NOTICE '    POLICIES cloned: %', LPAD(cnt::text, 5, ' ');
 
   -- Row-level security: enable it, and force it, on each table whose source table has it. This was done from
   -- inside the policy loop, so a table with row-level security and no policies (which denies every row to all

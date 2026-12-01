@@ -1,4 +1,4 @@
-import os
+import uuid
 from contextlib import contextmanager
 from unittest import mock
 
@@ -1120,7 +1120,7 @@ class CloneSchemaTest(BaseTestCase):
         schema the policy reads came out as ``s14.members`` and the clone's rows were filtered by the source
         tenant's data. Its role list was not quoted, so a mixed-case role folded to another role's name.
         """
-        role = 'Rls_Mixed_%d' % os.getpid()  # roles are cluster-wide: keep concurrent runs apart
+        role = 'Rls_Mixed_%s' % uuid.uuid4().hex[:8]  # roles are cluster-wide: keep concurrent runs apart
         with connection.cursor() as cursor:
             cursor.execute('CREATE ROLE "%s"' % role)
         self.addCleanup(self._drop_policy_role, role)
@@ -1148,6 +1148,30 @@ class CloneSchemaTest(BaseTestCase):
             self.assertIn('d14.members', expression)
             self.assertNotIn('s14.members', expression)
         self.assertIn("'s14.secret'", using)
+
+    def test_clone_schema_policy_that_reads_a_materialized_view(self):
+        """A policy reading a materialized view is cloned, reading the clone's materialized view.
+
+        With data copied, the materialized views are only created as the rows are, so the policies are created
+        after that.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s17')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s17.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE s17.members (name text)')
+            cursor.execute('CREATE MATERIALIZED VIEW s17.member_names AS SELECT name FROM s17.members')
+            cursor.execute('CREATE TABLE s17.docs (id int, owner text)')
+            cursor.execute('ALTER TABLE s17.docs ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY members_only ON s17.docs USING (owner IN (SELECT name FROM s17.member_names))')
+
+        CloneSchema().clone_schema(base_schema_name='s17', new_schema_name='d17')
+
+        [(name, _, using, _)] = self._policies('d17', 'docs')
+        self.assertEqual(name, 'members_only')
+        self.assertIn('d17.member_names', using)
 
     def test_clone_schema_refuses_a_policy_that_would_still_read_the_source(self):
         """A clone whose policy would still read the source schema is refused, not finished.
