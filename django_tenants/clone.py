@@ -3195,7 +3195,9 @@ BEGIN
           || CASE WHEN format_type(a.aggtranstype, NULL) = 'double precision[]' THEN 'float8[]' ELSE format_type(a.aggtranstype, NULL) END
           || CASE
               WHEN op.oprname IS NULL THEN ''
-              ELSE ', sortop = ' || op.oprname
+              -- Qualified: the aggregates are created with only the clone in the search path.
+              ELSE ', sortop = OPERATOR(' || CASE WHEN op.oprnamespace = src_oid THEN quote_ident(dest_schema)
+                                                  ELSE (SELECT quote_ident(opn.nspname) FROM pg_namespace opn WHERE opn.oid = op.oprnamespace) END || '.' || op.oprname || ')'
             END
           || CASE
               WHEN a.agginitval IS NULL THEN ''
@@ -3245,7 +3247,9 @@ BEGIN
           || CASE WHEN format_type(a.aggtranstype, NULL) = 'double precision[]' THEN 'float8[]' ELSE format_type(a.aggtranstype, NULL) END
           || CASE
               WHEN op.oprname IS NULL THEN ''
-              ELSE ', sortop = ' || op.oprname
+              -- Qualified: the aggregates are created with only the clone in the search path.
+              ELSE ', sortop = OPERATOR(' || CASE WHEN op.oprnamespace = src_oid THEN quote_ident(dest_schema)
+                                                  ELSE (SELECT quote_ident(opn.nspname) FROM pg_namespace opn WHERE opn.oid = op.oprnamespace) END || '.' || op.oprname || ')'
             END
           || CASE
               WHEN a.agginitval IS NULL THEN ''
@@ -3277,7 +3281,8 @@ BEGIN
     -- aggregate's transition function) then binds to the clone's objects, not the source tenant's. Bodies kept
     -- as strings are not checked, as pg_dump does, so one routine may call another created after it. What is
     -- bound at CREATE time must already exist, and the routines come in no particular order, so a statement that
-    -- fails is tried again after the others; when a round makes no progress the first failure is raised.
+    -- fails is tried again after the others. What still fails, such as a routine taking or returning a view's
+    -- row type, is tried again once the views exist.
     IF NOT bDDLOnly THEN
       spath_tmp := current_setting('check_function_bodies');
       PERFORM set_config('search_path', quote_ident(dest_schema), true);
@@ -3293,62 +3298,14 @@ BEGIN
             routinesleft := routinesleft || lastsql;
           END;
         END LOOP;
-        EXIT WHEN cardinality(routinesleft) = 0;
-        IF cardinality(routinesleft) = cardinality(routinedefs) THEN
-          lastsql := routinesleft[1];
-          EXECUTE lastsql;
-        END IF;
+        EXIT WHEN cardinality(routinesleft) = cardinality(routinedefs);
         routinedefs := routinesleft;
+        EXIT WHEN cardinality(routinedefs) = 0;
       END LOOP;
       lastsql = '';
       PERFORM set_config('check_function_bodies', spath_tmp, true);
     END IF;
 
-    -- A routine pinned to the source schema with SET search_path keeps that setting when cloned, so the clone's
-    -- routine, and every view, default and policy using it, would read the source tenant's tables. Pin it to the
-    -- clone instead, keeping the path's other schemas in order. Each element is stored quoted as quote_ident()
-    -- quotes it. With an empty search_path the signature comes out fully qualified, naming just this routine.
-    PERFORM set_config('search_path', '', true);
-    FOR arec IN
-        SELECT p.oid::regprocedure::text AS signature,
-               (SELECT string_agg(CASE WHEN btrim(m.elem[1]) = quote_ident(source_schema)
-                                       THEN quote_ident(dest_schema) ELSE btrim(m.elem[1]) END, ', ' ORDER BY m.n)
-                FROM regexp_matches(substr(cfg.setting, 13), '"(?:[^"]|"")*"|[^,\s][^,]*', 'g') WITH ORDINALITY AS m(elem, n)) AS new_path
-        FROM pg_proc p, unnest(p.proconfig) AS cfg(setting)
-        WHERE p.pronamespace = CASE WHEN bDDLOnly THEN src_oid
-                                    ELSE (SELECT dn.oid FROM pg_namespace dn WHERE dn.nspname = dest_schema) END
-          AND cfg.setting LIKE 'search\_path=%'
-          AND EXISTS (SELECT FROM regexp_matches(substr(cfg.setting, 13), '"(?:[^"]|"")*"|[^,\s][^,]*', 'g') AS s(elem)
-                      WHERE btrim(s.elem[1]) = quote_ident(source_schema))
-    LOOP
-      IF bDDLOnly AND left(arec.signature, length(quote_ident(source_schema)) + 1) = quote_ident(source_schema) || '.' THEN
-        arec.signature := quote_ident(dest_schema) || substr(arec.signature, length(quote_ident(source_schema)) + 1);
-      END IF;
-      lastsql = 'ALTER ' || CASE WHEN is_prokind THEN 'ROUTINE ' ELSE 'FUNCTION ' END || arec.signature
-                || ' SET search_path TO ' || arec.new_path;
-      IF bDDLOnly THEN
-        RAISE INFO '%;', lastsql;
-      ELSE
-        IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
-        EXECUTE lastsql;
-      END IF;
-      lastsql = '';
-    END LOOP;
-
-    -- Refuse a clone whose routines Postgres has still bound to source objects: such a routine, called from the
-    -- clone's views, defaults or policies, would read the source tenant's data. pg_identify_object() returns
-    -- schema names quoted, so compare them with quote_ident(source_schema).
-    IF NOT bDDLOnly THEN
-      SELECT string_agg(DISTINCT p.oid::regprocedure::text, ', ') INTO buffer
-      FROM pg_proc p
-      JOIN pg_namespace pn ON pn.oid = p.pronamespace
-      JOIN pg_depend d ON d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid
-      WHERE pn.nspname = dest_schema
-        AND (pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0)).schema = quote_ident(source_schema);
-      IF buffer IS NOT NULL THEN
-        RAISE EXCEPTION 'Cloned routines % still refer to objects in source schema %; refusing to finish the clone.', buffer, source_schema;
-      END IF;
-    END IF;
 
   -- Create views
   action := 'Views';
@@ -3613,6 +3570,81 @@ BEGIN
           END IF;
         END LOOP;
   RAISE NOTICE 'Deferrd VIEWS cloned:%', LPAD(cnt::text, 5, ' ');
+  END IF;
+
+  -- Create the routines that needed a view or materialized view to exist; when a round makes no progress the
+  -- first failure is raised. With data copied, materialized views are only created with the rows, so a routine
+  -- taking or returning one's row type cannot be cloned.
+  IF NOT bDDLOnly AND cardinality(routinedefs) > 0 THEN
+    spath_tmp := current_setting('check_function_bodies');
+    PERFORM set_config('search_path', quote_ident(dest_schema), true);
+    PERFORM set_config('check_function_bodies', 'off', true);
+    LOOP
+      routinesleft := ARRAY[]::text[];
+      FOREACH lastsql IN ARRAY routinedefs
+      LOOP
+        IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+        BEGIN
+          EXECUTE lastsql;
+        EXCEPTION WHEN OTHERS THEN
+          routinesleft := routinesleft || lastsql;
+        END;
+      END LOOP;
+      EXIT WHEN cardinality(routinesleft) = 0;
+      IF cardinality(routinesleft) = cardinality(routinedefs) THEN
+        lastsql := routinesleft[1];
+        EXECUTE lastsql;
+      END IF;
+      routinedefs := routinesleft;
+    END LOOP;
+    lastsql = '';
+    PERFORM set_config('check_function_bodies', spath_tmp, true);
+  END IF;
+
+  -- A routine pinned to the source schema with SET search_path keeps that setting when cloned, so the clone's
+  -- routine, and every view, default and policy using it, would read the source tenant's tables. Pin it to the
+  -- clone instead, keeping the path's other schemas in order. Each element is stored quoted as quote_ident()
+  -- quotes it. With an empty search_path the signature comes out fully qualified, naming just this routine.
+  PERFORM set_config('search_path', '', true);
+  FOR arec IN
+      SELECT p.oid::regprocedure::text AS signature,
+             (SELECT string_agg(CASE WHEN btrim(m.elem[1]) = quote_ident(source_schema)
+                                     THEN quote_ident(dest_schema) ELSE btrim(m.elem[1]) END, ', ' ORDER BY m.n)
+              FROM regexp_matches(substr(cfg.setting, 13), '"(?:[^"]|"")*"|[^,\s][^,]*', 'g') WITH ORDINALITY AS m(elem, n)) AS new_path
+      FROM pg_proc p, unnest(p.proconfig) AS cfg(setting)
+      WHERE p.pronamespace = CASE WHEN bDDLOnly THEN src_oid
+                                  ELSE (SELECT dn.oid FROM pg_namespace dn WHERE dn.nspname = dest_schema) END
+        AND cfg.setting LIKE 'search\_path=%'
+        AND EXISTS (SELECT FROM regexp_matches(substr(cfg.setting, 13), '"(?:[^"]|"")*"|[^,\s][^,]*', 'g') AS s(elem)
+                    WHERE btrim(s.elem[1]) = quote_ident(source_schema))
+  LOOP
+    IF bDDLOnly AND left(arec.signature, length(quote_ident(source_schema)) + 1) = quote_ident(source_schema) || '.' THEN
+      arec.signature := quote_ident(dest_schema) || substr(arec.signature, length(quote_ident(source_schema)) + 1);
+    END IF;
+    lastsql = 'ALTER ' || CASE WHEN is_prokind THEN 'ROUTINE ' ELSE 'FUNCTION ' END || arec.signature
+              || ' SET search_path TO ' || arec.new_path;
+    IF bDDLOnly THEN
+      RAISE INFO '%;', lastsql;
+    ELSE
+      IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+      EXECUTE lastsql;
+    END IF;
+    lastsql = '';
+  END LOOP;
+
+  -- Refuse a clone whose routines Postgres has still bound to source objects: such a routine, called from the
+  -- clone's views, defaults or policies, would read the source tenant's data. pg_identify_object() returns
+  -- schema names quoted, so compare them with quote_ident(source_schema).
+  IF NOT bDDLOnly THEN
+    SELECT string_agg(DISTINCT p.oid::regprocedure::text, ', ') INTO buffer
+    FROM pg_proc p
+    JOIN pg_namespace pn ON pn.oid = p.pronamespace
+    JOIN pg_depend d ON d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid
+    WHERE pn.nspname = dest_schema
+      AND (pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0)).schema = quote_ident(source_schema);
+    IF buffer IS NOT NULL THEN
+      RAISE EXCEPTION 'Cloned routines % still refer to objects in source schema %; refusing to finish the clone.', buffer, source_schema;
+    END IF;
   END IF;
 
   -- Issue 90 Move create functions to before views

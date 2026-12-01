@@ -1254,7 +1254,8 @@ class CloneSchemaTest(BaseTestCase):
         function: none of them looks at the search path again when called. A function calling one created after
         it is cloned too. An unqualified name in a routine finds the clone's object even when public has one of
         the same name, while a name only public has still finds public's. A routine taking one of the schema's own
-        types keeps its privileges and comment.
+        types keeps its privileges and comment, and one taking or returning a view's row type is cloned too, as is
+        an aggregate whose sort operator is in public.
         """
         self.addCleanup(self._drop_public_functions)
         Client = get_tenant_model()
@@ -1294,6 +1295,17 @@ class CloneSchemaTest(BaseTestCase):
             # has a function of that name and the clone does not yet.
             cursor.execute("CREATE OR REPLACE FUNCTION \"s21-hyphen\".dt_clone_test_helper() RETURNS text LANGUAGE sql "
                            "RETURN 'tenant'")
+            cursor.execute('CREATE VIEW "s21-hyphen".note_view AS SELECT body FROM "s21-hyphen".notes')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".body_of(n "s21-hyphen".note_view) RETURNS text LANGUAGE sql '
+                           'RETURN n.body')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".viewed() RETURNS SETOF "s21-hyphen".note_view '
+                           'LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT * FROM note_view; END $$')
+            cursor.execute('CREATE FUNCTION public.dt_clone_test_gt(bigint, bigint) RETURNS boolean LANGUAGE sql '
+                           'RETURN $1 > $2')
+            cursor.execute('CREATE OPERATOR public.>>> (leftarg = bigint, rightarg = bigint, '
+                           'function = public.dt_clone_test_gt)')
+            cursor.execute('CREATE AGGREGATE "s21-hyphen".biggest(bigint) '
+                           '(sfunc = "s21-hyphen".add_up, stype = bigint, sortop = OPERATOR(public.>>>))')
 
         CloneSchema().clone_schema(base_schema_name='s21-hyphen', new_schema_name='d21')
 
@@ -1307,11 +1319,18 @@ class CloneSchemaTest(BaseTestCase):
             cursor.execute("SELECT d21.helped(), d21.is_happy('happy'), "
                            "obj_description('d21.is_happy(d21.mood)'::regprocedure, 'pg_proc')")
             self.assertEqual(cursor.fetchone(), ('tenantpublic only', True, 'mood check'))
+            cursor.execute('SELECT d21.body_of(v) FROM d21.note_view v')
+            self.assertEqual(cursor.fetchall(), [('source secret',)])
+            cursor.execute("SELECT 'd21.viewed()'::regprocedure IS NOT NULL, "
+                           "'d21.biggest(bigint)'::regprocedure IS NOT NULL")
+            self.assertEqual(cursor.fetchone(), (True, True))
 
     @staticmethod
     def _drop_public_functions():
         with connection.cursor() as cursor:
-            cursor.execute('DROP FUNCTION IF EXISTS public.dt_clone_test_helper(), public.dt_clone_test_public_only() CASCADE')
+            cursor.execute('DROP OPERATOR IF EXISTS public.>>> (bigint, bigint) CASCADE')
+            cursor.execute('DROP FUNCTION IF EXISTS public.dt_clone_test_helper(), public.dt_clone_test_public_only(), '
+                           'public.dt_clone_test_gt(bigint, bigint) CASCADE')
 
     def test_clone_schema_views_keep_their_security_options(self):
         """Views keep security_invoker, security_barrier and check_option.
