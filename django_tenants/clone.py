@@ -3575,6 +3575,7 @@ BEGIN
   -- Create the routines that needed a view or materialized view to exist; when a round makes no progress the
   -- first failure is raised. With data copied, materialized views are only created with the rows, so a routine
   -- taking or returning one's row type cannot be cloned.
+  action := 'Functions needing views';
   IF NOT bDDLOnly AND cardinality(routinedefs) > 0 THEN
     spath_tmp := current_setting('check_function_bodies');
     PERFORM set_config('search_path', quote_ident(dest_schema), true);
