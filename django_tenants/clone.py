@@ -513,8 +513,10 @@ $$
       --Issue#17 fix for case-sensitive tables
 		  -- SELECT count(*) INTO v_cnt1 FROM information_schema.tables t WHERE EXISTS (SELECT REGEXP_MATCHES(s.table_name, '([A-Z]+)','g') FROM information_schema.tables s
 		  -- WHERE t.table_schema=s.table_schema AND t.table_name=s.table_name AND t.table_schema = quote_ident(in_schema) AND t.table_name = quote_ident(in_table) AND t.table_type = 'BASE TABLE');
-		  SELECT count(*) INTO v_cnt1 FROM information_schema.tables t WHERE EXISTS (SELECT REGEXP_MATCHES(s.table_name, '([A-Z]+)','g') FROM information_schema.tables s
-		  WHERE t.table_schema=s.table_schema AND t.table_name=s.table_name AND t.table_schema = in_schema AND t.table_name = in_table AND t.table_type = 'BASE TABLE');
+		  -- The table is looked up by name in its schema, which pg_class indexes: information_schema.tables cannot be,
+		  -- so the self-join above read every schema's tables, each time, and grew slower with every schema in the database.
+		  SELECT count(*) INTO v_cnt1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		  WHERE n.nspname = in_schema AND c.relname = in_table AND c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND in_table ~ '[A-Z]';
 
       --Issue#19 put double-quotes around SQL keyword column names
       -- Issue#121: fix keyword lookup for table name not column name that does not apply here
@@ -579,8 +581,9 @@ $$
       --Issue#17 fix for case-sensitive tables
       -- SELECT count(*) INTO v_cnt1 FROM information_schema.tables t WHERE EXISTS (SELECT REGEXP_MATCHES(s.table_name, '([A-Z]+)','g') FROM information_schema.tables s
       -- WHERE t.table_schema=s.table_schema AND t.table_name=s.table_name AND t.table_schema = quote_ident(in_schema) AND t.table_name = quote_ident(in_table) AND t.table_type = 'BASE TABLE');
-      SELECT count(*) INTO v_cnt1 FROM information_schema.tables t WHERE EXISTS (SELECT REGEXP_MATCHES(s.table_name, '([A-Z]+)','g') FROM information_schema.tables s
-      WHERE t.table_schema=s.table_schema AND t.table_name=s.table_name AND t.table_schema = in_schema AND t.table_name = in_table AND t.table_type = 'BASE TABLE');
+      -- Looked up in pg_class by name and schema, as for a partition above.
+      SELECT count(*) INTO v_cnt1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = in_schema AND c.relname = in_table AND c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND in_table ~ '[A-Z]';
       IF v_cnt1 > 0 THEN
         -- Issue#31 fix
         -- v_table_ddl := 'CREATE ' || v_temp || ' TABLE ' || in_schema || '."' || in_table || '" (' || E'\n';
@@ -621,8 +624,11 @@ $$
          END IF;
 
          --Issue#17 put double-quotes around case-sensitive column names
-         SELECT COUNT(*) INTO v_cnt1 FROM information_schema.columns t WHERE EXISTS (SELECT REGEXP_MATCHES(s.column_name, '([A-Z]+)','g') FROM information_schema.columns s
-         WHERE t.table_schema=s.table_schema and t.table_name=s.table_name and t.column_name=s.column_name AND t.table_schema = quote_ident(in_schema) AND column_name = v_colrec.column_name);
+         -- The column is this table's own, so only its name needs looking at. This was a self-join of
+         -- information_schema.columns, which reads every schema's columns for each column cloned and grew slower with
+         -- every schema in the database; and it compared the schema with quote_ident(in_schema), so in a schema
+         -- whose name needs quoting it found nothing and a mixed-case column went unquoted.
+         v_cnt1 := CASE WHEN v_colrec.column_name ~ '[A-Z]' THEN 1 ELSE 0 END;
 
          --Issue#19 put double-quotes around SQL keyword column names
          SELECT COUNT(*) INTO v_cnt2 FROM pg_get_keywords() WHERE word = v_colrec.column_name AND catcode = 'R';
@@ -1722,20 +1728,23 @@ BEGIN
   -- Otherwise, they would have to be re-initialized manually after they are cloned, i.e., nextval returns inaccurate info.
   -- NOTE: pg_dump exports serial columns the same as sequence columns, so while a table can be created with a serial column, when it is exported, it appears just like a sequence with nextval definition
 
+  -- Both pg_depend joins name the catalogues of the sequence and its table, classid and refclassid: pg_depend's
+  -- indexes lead with them, so without them the NOT EXISTS below, run once per sequence, scanned the whole of
+  -- pg_depend each time -- every schema's dependencies -- and the clone grew slower with every schema in the database.
   FOR relid, aschema, tblname, colname, seqname, deptype, attidentity, seqtype, coldef, formattype, seqowner, lastvalue IN
     SELECT a.attrelid as relid, tns.nspname AS schema, t.relname AS table_name, a.attname AS column_name, s.relname AS sequence_name, COALESCE(d.deptype, ''), COALESCE(a.attidentity, '') as attidentity,
     CASE WHEN a.attidentity IS NULL THEN '' WHEN a.attidentity in ('a','d') THEN 'IDENTITY' ELSE '' END as seqtype,
     (SELECT * FROM public.pg_get_coldef(tns.nspname,t.relname,a.attname)) as coldef, pg_catalog.format_type(a.atttypid, a.atttypmod) as format_type, pg_get_userbyid (s.relowner) as owner,
     (SELECT COALESCE(lastvalue, -999) as lastvalue FROM pg_sequences WHERE schemaname = source_schema AND sequencename = s.relname and sequenceowner = pg_get_userbyid (s.relowner)) as lastvalue
     FROM pg_namespace tns JOIN pg_class t ON tns.oid = t.relnamespace AND t.relkind IN ('p', 'r') JOIN pg_attribute a ON t.oid = a.attrelid AND NOT a.attisdropped
-    JOIN pg_depend d ON t.oid = d.refobjid AND d.refobjsubid = a.attnum JOIN pg_class s ON d.objid = s.oid and s.relkind = 'S' JOIN pg_namespace sns ON s.relnamespace = sns.oid AND tns.nspname = source_schema
+    JOIN pg_depend d ON d.refclassid = 'pg_catalog.pg_class'::regclass AND t.oid = d.refobjid AND d.refobjsubid = a.attnum AND d.classid = 'pg_catalog.pg_class'::regclass JOIN pg_class s ON d.objid = s.oid and s.relkind = 'S' JOIN pg_namespace sns ON s.relnamespace = sns.oid AND tns.nspname = source_schema
     UNION
     SELECT 0 as relid, ss.schemaname as schema, '' AS table_name, '' as column_name, ss.sequencename as sequence_name, '' as deptype, '' as attidentity, '' as seqtype, '' as coldef, ss.data_type::text as format_type,
     ss.sequenceowner as owner, COALESCE(ss.last_value, -999) as lastvalue
     FROM pg_sequences ss where ss.schemaname = source_schema
     AND NOT EXISTS
     (SELECT 1 FROM pg_namespace tns JOIN pg_class t ON tns.oid = t.relnamespace AND t.relkind IN ('p', 'r') JOIN pg_attribute a ON t.oid = a.attrelid AND NOT a.attisdropped
-    JOIN pg_depend d ON t.oid = d.refobjid AND d.refobjsubid = a.attnum JOIN pg_class s ON d.objid = s.oid and s.relkind = 'S' JOIN pg_namespace sns ON s.relnamespace = sns.oid AND tns.nspname = source_schema and s.relname = ss.sequencename)
+    JOIN pg_depend d ON d.refclassid = 'pg_catalog.pg_class'::regclass AND t.oid = d.refobjid AND d.refobjsubid = a.attnum AND d.classid = 'pg_catalog.pg_class'::regclass JOIN pg_class s ON d.objid = s.oid and s.relkind = 'S' JOIN pg_namespace sns ON s.relnamespace = sns.oid AND tns.nspname = source_schema and s.relname = ss.sequencename)
     ORDER BY 5
   LOOP
     cnt := cnt + 1;

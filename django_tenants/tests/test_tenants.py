@@ -1389,6 +1389,38 @@ class CloneSchemaTest(BaseTestCase):
         self.assertIn('mydemo15.members', using)
         self.assertNotIn(' demo15.members', using)
 
+    def test_clone_schema_whose_name_needs_quoting_keeps_a_mixed_case_column(self):
+        """A mixed-case column, in a table pg_get_tabledef() writes, in a schema whose name needs quoting.
+
+        pg_get_tabledef() decided whether to quote a column by looking it up in information_schema.columns
+        under ``quote_ident(in_schema)``, which quotes a hyphenated name, so it found nothing there: the
+        column went into the CREATE TABLE unquoted, folded to lower case, and copying the rows failed with:
+        column "FlagName" of relation "flagged" does not exist.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s8-hyphen')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s8.test.com').save()
+
+        with connection.cursor() as cursor:
+            # An enum is information_schema's USER-DEFINED, which sends the table through pg_get_tabledef().
+            cursor.execute('CREATE TYPE "s8-hyphen".flag_kind AS ENUM (\'a\', \'b\')')
+            cursor.execute(
+                'CREATE TABLE "s8-hyphen".flagged (id serial PRIMARY KEY, kind "s8-hyphen".flag_kind, "FlagName" text)'
+            )
+            cursor.execute('INSERT INTO "s8-hyphen".flagged (kind, "FlagName") VALUES (\'a\', \'first\')')
+
+        CloneSchema().clone_schema(base_schema_name='s8-hyphen', new_schema_name='d8-hyphen')
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'd8-hyphen' AND table_name = 'flagged' ORDER BY ordinal_position"
+            )
+            self.assertEqual([row[0] for row in cursor.fetchall()], ['id', 'kind', 'FlagName'])
+            cursor.execute('SELECT "FlagName" FROM "d8-hyphen".flagged')
+            self.assertEqual(cursor.fetchall(), [('first',)])
+
     def test_clone_schema_keeps_unique_constraint_names(self):
         """A clone's unique constraints carry their source's names.
 
