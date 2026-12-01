@@ -1247,6 +1247,47 @@ class CloneSchemaTest(BaseTestCase):
             cursor.execute('SELECT count(*) FROM "s18-hyphen".notes')
             self.assertEqual(cursor.fetchone(), (2,))
 
+    def test_clone_schema_routines_bind_to_the_clone_when_created(self):
+        """What Postgres binds when a routine is created binds to the clone's objects, not the source's.
+
+        That is SQL-standard bodies (BEGIN ATOMIC and RETURN), argument defaults and an aggregate's transition
+        function: none of them looks at the search path again when called. A function calling one created after
+        it is cloned too.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s21-hyphen')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s21-hyphen.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE "s21-hyphen".notes (body text)')
+            cursor.execute("INSERT INTO \"s21-hyphen\".notes VALUES ('source secret')")
+            cursor.execute('CREATE FUNCTION "s21-hyphen".atomic_count() RETURNS bigint LANGUAGE sql '
+                           'BEGIN ATOMIC SELECT count(*) FROM "s21-hyphen".notes; END')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".return_count() RETURNS bigint LANGUAGE sql '
+                           'RETURN (SELECT count(*) FROM "s21-hyphen".notes)')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".with_default(n bigint DEFAULT "s21-hyphen".atomic_count()) '
+                           'RETURNS bigint LANGUAGE sql RETURN n')
+            # Replacing it moves its pg_proc row after with_default's, which needs it to exist when created.
+            cursor.execute('CREATE OR REPLACE FUNCTION "s21-hyphen".atomic_count() RETURNS bigint LANGUAGE sql '
+                           'BEGIN ATOMIC SELECT count(*) FROM "s21-hyphen".notes; END')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".add_up(acc bigint, x bigint) RETURNS bigint LANGUAGE sql '
+                           'RETURN acc + x')
+            cursor.execute('CREATE AGGREGATE "s21-hyphen".total(bigint) (sfunc = "s21-hyphen".add_up, stype = bigint)')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".z_callee() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".a_caller() RETURNS int LANGUAGE sql '
+                           'AS $$ SELECT "s21-hyphen".z_callee() $$')
+
+        CloneSchema().clone_schema(base_schema_name='s21-hyphen', new_schema_name='d21')
+
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO \"s21-hyphen\".notes VALUES ('added to the source after the clone')")
+            cursor.execute('SELECT d21.atomic_count(), d21.return_count(), d21.with_default(), d21.a_caller()')
+            self.assertEqual(cursor.fetchone(), (1, 1, 1, 1))
+            cursor.execute("SELECT aggtransfn::regprocedure::text FROM pg_aggregate "
+                           "WHERE aggfnoid = 'd21.total(bigint)'::regprocedure")
+            self.assertEqual(cursor.fetchone(), ('d21.add_up(bigint,bigint)',))
+
     def test_clone_schema_views_keep_their_security_options(self):
         """Views keep security_invoker, security_barrier and check_option.
 

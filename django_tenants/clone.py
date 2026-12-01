@@ -1168,6 +1168,8 @@ DECLARE
   bWindows         boolean;
   arec             RECORD;
   policydefs       text[];
+  routinedefs      text[] := ARRAY[]::text[];
+  routinesleft     text[];
   cntables         integer;
   cnt              integer;
   cnt1             integer;
@@ -3121,7 +3123,7 @@ BEGIN
           IF bDebug THEN RAISE NOTICE 'DEBUG: %', dest_qry; END IF;
           lastsql = dest_qry;
           IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
-          EXECUTE lastsql;
+          routinedefs := routinedefs || lastsql;
           lastsql = '';
 
           -- Issue#91 Fix
@@ -3137,7 +3139,7 @@ BEGIN
           END IF;
           lastsql = dest_qry;
           IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
-          EXECUTE lastsql;
+          routinedefs := routinedefs || lastsql;
           lastsql = '';
         END IF;
       END LOOP;
@@ -3154,7 +3156,7 @@ BEGIN
         ELSE
           lastsql = dest_qry;
           IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
-          EXECUTE lastsql;
+          routinedefs := routinedefs || lastsql;
           lastsql = '';
         END IF;
       END LOOP;
@@ -3209,7 +3211,7 @@ BEGIN
         ELSE
           lastsql = dest_qry;
           IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
-          EXECUTE lastsql;
+          routinedefs := routinedefs || lastsql;
           lastsql = '';
         END IF;
 
@@ -3259,12 +3261,45 @@ BEGIN
         ELSE
           lastsql = dest_qry;
           IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
-          EXECUTE lastsql;
+          routinedefs := routinedefs || lastsql;
           lastsql = '';
         END IF;
 
       END LOOP;
       RAISE NOTICE '   FUNCTIONS cloned: %', LPAD(cnt::text, 5, ' ');
+    END IF;
+
+    -- The routines were deparsed with the source schema first in the search path, so names in them that resolve
+    -- there come out unqualified. Create them with the clone first instead: whatever Postgres binds at CREATE
+    -- time (SQL-standard BEGIN ATOMIC and RETURN bodies, argument defaults, argument and result types, an
+    -- aggregate's transition function) then binds to the clone's objects, not the source tenant's. Bodies kept
+    -- as strings are not checked, as pg_dump does, so one routine may call another created after it. What is
+    -- bound at CREATE time must already exist, and the routines come in no particular order, so a statement that
+    -- fails is tried again after the others; when a round makes no progress the first failure is raised.
+    IF NOT bDDLOnly THEN
+      spath_tmp := current_setting('check_function_bodies');
+      PERFORM set_config('search_path', quote_ident(dest_schema) || ', public', true);
+      PERFORM set_config('check_function_bodies', 'off', true);
+      LOOP
+        routinesleft := ARRAY[]::text[];
+        FOREACH lastsql IN ARRAY routinedefs
+        LOOP
+          IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+          BEGIN
+            EXECUTE lastsql;
+          EXCEPTION WHEN OTHERS THEN
+            routinesleft := routinesleft || lastsql;
+          END;
+        END LOOP;
+        EXIT WHEN cardinality(routinesleft) = 0;
+        IF cardinality(routinesleft) = cardinality(routinedefs) THEN
+          lastsql := routinesleft[1];
+          EXECUTE lastsql;
+        END IF;
+        routinedefs := routinesleft;
+      END LOOP;
+      lastsql = '';
+      PERFORM set_config('check_function_bodies', spath_tmp, true);
     END IF;
 
     -- A routine pinned to the source schema with SET search_path keeps that setting when cloned, so the clone's
@@ -3297,6 +3332,21 @@ BEGIN
       END IF;
       lastsql = '';
     END LOOP;
+
+    -- Refuse a clone whose routines Postgres has still bound to source objects: such a routine, called from the
+    -- clone's views, defaults or policies, would read the source tenant's data. pg_identify_object() returns
+    -- schema names quoted, so compare them with quote_ident(source_schema).
+    IF NOT bDDLOnly THEN
+      SELECT string_agg(DISTINCT p.oid::regprocedure::text, ', ') INTO buffer
+      FROM pg_proc p
+      JOIN pg_namespace pn ON pn.oid = p.pronamespace
+      JOIN pg_depend d ON d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid
+      WHERE pn.nspname = dest_schema
+        AND (pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0)).schema = quote_ident(source_schema);
+      IF buffer IS NOT NULL THEN
+        RAISE EXCEPTION 'Cloned routines % still refer to objects in source schema %; refusing to finish the clone.', buffer, source_schema;
+      END IF;
+    END IF;
 
   -- Create views
   action := 'Views';
