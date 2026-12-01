@@ -1,3 +1,4 @@
+import os
 from contextlib import contextmanager
 from unittest import mock
 
@@ -1119,7 +1120,7 @@ class CloneSchemaTest(BaseTestCase):
         schema the policy reads came out as ``s14.members`` and the clone's rows were filtered by the source
         tenant's data. Its role list was not quoted, so a mixed-case role folded to another role's name.
         """
-        role = 'Rls_Mixed'
+        role = 'Rls_Mixed_%d' % os.getpid()  # roles are cluster-wide: keep concurrent runs apart
         with connection.cursor() as cursor:
             cursor.execute('CREATE ROLE "%s"' % role)
         self.addCleanup(self._drop_policy_role, role)
@@ -1147,6 +1148,27 @@ class CloneSchemaTest(BaseTestCase):
             self.assertIn('d14.members', expression)
             self.assertNotIn('s14.members', expression)
         self.assertIn("'s14.secret'", using)
+
+    def test_clone_schema_refuses_a_policy_that_would_still_read_the_source(self):
+        """A clone whose policy would still read the source schema is refused, not finished.
+
+        A source table named like a catalogue relation is hidden by pg_catalog when the policy is read, so it
+        comes out qualified with the source schema and the clone's policy would read the source tenant's table.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s16')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s16.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE s16.pg_class (name text)')
+            cursor.execute('CREATE TABLE s16.docs (id int, owner text)')
+            cursor.execute('ALTER TABLE s16.docs ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY members_only ON s16.docs USING (owner IN (SELECT name FROM s16.pg_class))')
+
+        with self.assertRaisesMessage(Exception, 'still refer to objects in source schema'):
+            CloneSchema().clone_schema(base_schema_name='s16', new_schema_name='d16')
+        self.assertFalse(schema_exists('d16'))
 
     def test_clone_schema_policies_when_the_clone_name_ends_with_the_source_name(self):
         """A clone named like its source with a prefix (``demo15`` to ``mydemo15``) gets its policies.

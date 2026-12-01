@@ -3611,6 +3611,27 @@ BEGIN
       lastsql = '';
     END IF;
   END LOOP;
+  -- A source object that pg_catalog or a temporary table hides from the search path above (a source table
+  -- named pg_class, a source function with a built-in's name and arguments) is read qualified with the source
+  -- schema, and so would stay the source's in the clone. Refuse to finish a clone whose policies still depend on
+  -- anything in the source schema, rather than leave one filtering its rows by another tenant's data.
+  IF NOT bDDLOnly THEN
+    SELECT string_agg(DISTINCT quote_ident(t.relname) || '.' || quote_ident(p.polname), ', ') INTO buffer
+    FROM pg_catalog.pg_policy p
+    JOIN pg_catalog.pg_class t ON t.oid = p.polrelid
+    JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
+    JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_policy'::regclass AND d.objid = p.oid
+    WHERE tn.nspname = dest_schema AND (
+         (d.refclassid = 'pg_catalog.pg_class'::regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_class o JOIN pg_catalog.pg_namespace onn ON onn.oid = o.relnamespace WHERE o.oid = d.refobjid AND onn.nspname = source_schema))
+      OR (d.refclassid = 'pg_catalog.pg_proc'::regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc o JOIN pg_catalog.pg_namespace onn ON onn.oid = o.pronamespace WHERE o.oid = d.refobjid AND onn.nspname = source_schema))
+      OR (d.refclassid = 'pg_catalog.pg_type'::regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_type o JOIN pg_catalog.pg_namespace onn ON onn.oid = o.typnamespace WHERE o.oid = d.refobjid AND onn.nspname = source_schema))
+      OR (d.refclassid = 'pg_catalog.pg_operator'::regclass AND EXISTS (SELECT 1 FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace onn ON onn.oid = o.oprnamespace WHERE o.oid = d.refobjid AND onn.nspname = source_schema))
+    );
+    IF buffer IS NOT NULL THEN
+      RAISE EXCEPTION 'Cloned policies % still refer to objects in source schema %; refusing to finish the clone.', buffer, quote_ident(source_schema);
+    END IF;
+  END IF;
+
   -- Row-level security itself is enabled in its own section, after the rows are copied.
   IF bDDLOnly AND array_length(policydefs, 1) > 0 THEN
     RAISE INFO 'set search_path = public, %;', quote_ident(dest_schema);
