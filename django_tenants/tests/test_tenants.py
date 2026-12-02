@@ -1,3 +1,4 @@
+import uuid
 from contextlib import contextmanager
 from unittest import mock
 
@@ -1031,6 +1032,358 @@ class CloneSchemaTest(BaseTestCase):
             row = cursor.fetchone()
         self.assertIsNotNone(row)
         self.assertIn('WHERE flag', row[0])
+
+    @staticmethod
+    def _row_security(schema):
+        """Each table's name with its ENABLE and FORCE ROW LEVEL SECURITY flags."""
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relkind IN ('r', 'p') ORDER BY 1", [schema]
+            )
+            return cursor.fetchall()
+
+    def test_clone_schema_keeps_row_level_security(self):
+        """A clone's tables have row-level security enabled, and forced, exactly where the source's do.
+
+        clone_schema() enabled it only from inside its loop over the source's policies, for a table it then
+        looked up by ``quote_ident()`` of its name and with relkind 'r'. So the clone's table was left with
+        row-level security off, and its policies not enforced, when the source table's name needs quoting,
+        when it is partitioned, or when it has row-level security on and no policies (which denies every row to
+        everyone but its owner). FORCE ROW LEVEL SECURITY was never copied.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s13')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s13.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE s13.plain (id int, owner text)')
+            cursor.execute('ALTER TABLE s13.plain ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY own ON s13.plain USING (owner = current_user)')
+
+            cursor.execute('CREATE TABLE s13."Secret" (id int, owner text)')
+            cursor.execute('ALTER TABLE s13."Secret" ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY own ON s13."Secret" USING (owner = current_user)')
+
+            cursor.execute('CREATE TABLE s13.no_policies (id int)')
+            cursor.execute('ALTER TABLE s13.no_policies ENABLE ROW LEVEL SECURITY')
+
+            cursor.execute('CREATE TABLE s13.forced (id int, owner text)')
+            cursor.execute('ALTER TABLE s13.forced ENABLE ROW LEVEL SECURITY')
+            cursor.execute('ALTER TABLE s13.forced FORCE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY own ON s13.forced USING (owner = current_user)')
+
+            cursor.execute('CREATE TABLE s13.parted (id int NOT NULL, owner text) PARTITION BY RANGE (id)')
+            cursor.execute('CREATE TABLE s13.parted_low PARTITION OF s13.parted FOR VALUES FROM (0) TO (100)')
+            cursor.execute('ALTER TABLE s13.parted ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY own ON s13.parted USING (owner = current_user)')
+
+            cursor.execute("INSERT INTO s13.forced VALUES (1, current_user)")
+
+        CloneSchema().clone_schema(base_schema_name='s13', new_schema_name='d13')
+
+        expected = [('Secret', True, False), ('forced', True, True), ('no_policies', True, False),
+                    ('parted', True, False), ('parted_low', False, False), ('plain', True, False)]
+        tables = [table for table, _, _ in expected]
+        self.assertEqual([row for row in self._row_security('s13') if row[0] in tables], expected)
+        self.assertEqual([row for row in self._row_security('d13') if row[0] in tables], expected)
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT id FROM d13.forced')
+            self.assertEqual(cursor.fetchall(), [(1,)])
+
+    @staticmethod
+    def _policies(schema, table):
+        """Each policy's name, roles, USING and WITH CHECK, read with the search path at public."""
+        connection.set_schema_to_public()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT p.polname, ARRAY(SELECT rolname::text FROM pg_roles WHERE oid = ANY (p.polroles) ORDER BY 1), "
+                "pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid) "
+                "FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relname = %s ORDER BY 1", [schema, table]
+            )
+            return cursor.fetchall()
+
+    @staticmethod
+    def _drop_policy_role(role):
+        connection.set_schema_to_public()
+        with connection.cursor() as cursor:
+            cursor.execute('DROP OWNED BY "%s"' % role)
+            cursor.execute('DROP ROLE IF EXISTS "%s"' % role)
+
+    def test_clone_schema_policies_refer_to_the_clone_tables(self):
+        """A cloned policy reads the clone's tables, keeps its text and roles, and applies to the clone's table.
+
+        clone_schema() built CREATE POLICY from pg_policies with the search path empty, so a table of the source
+        schema the policy reads came out as ``s14.members`` and the clone's rows were filtered by the source
+        tenant's data. Its role list was not quoted, so a mixed-case role folded to another role's name.
+        """
+        role = 'Rls_Mixed_%s' % uuid.uuid4().hex[:8]  # roles are cluster-wide: keep concurrent runs apart
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE ROLE "%s"' % role)
+        self.addCleanup(self._drop_policy_role, role)
+
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s14')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s14.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE s14.members (name text)')
+            cursor.execute('CREATE TABLE s14.docs (id int, owner text)')
+            cursor.execute('ALTER TABLE s14.docs ENABLE ROW LEVEL SECURITY')
+            cursor.execute(
+                'CREATE POLICY members_only ON s14.docs TO "%s" '
+                "USING (owner IN (SELECT name FROM s14.members) AND owner <> 's14.secret') "
+                'WITH CHECK (owner IN (SELECT name FROM s14.members))' % role
+            )
+            cursor.execute("COMMENT ON POLICY members_only ON s14.docs IS 'members see their own'")
+
+        CloneSchema().clone_schema(base_schema_name='s14', new_schema_name='d14')
+
+        [(name, roles, using, check)] = self._policies('d14', 'docs')
+        self.assertEqual((name, roles), ('members_only', [role]))
+        for expression in (using, check):
+            self.assertIn('d14.members', expression)
+            self.assertNotIn('s14.members', expression)
+        self.assertIn("'s14.secret'", using)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT obj_description(p.oid, 'pg_policy') FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'd14' AND c.relname = 'docs'"
+            )
+            self.assertEqual(cursor.fetchone()[0], 'members see their own')
+
+    def test_clone_schema_policy_that_reads_a_materialized_view(self):
+        """A policy reading a materialized view is cloned, reading the clone's materialized view.
+
+        With data copied, the materialized views are only created as the rows are, so the policies are created
+        after that.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s17')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s17.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE s17.members (name text)')
+            cursor.execute('CREATE MATERIALIZED VIEW s17.member_names AS SELECT name FROM s17.members')
+            cursor.execute('CREATE TABLE s17.docs (id int, owner text)')
+            cursor.execute('ALTER TABLE s17.docs ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY members_only ON s17.docs USING (owner IN (SELECT name FROM s17.member_names))')
+
+        CloneSchema().clone_schema(base_schema_name='s17', new_schema_name='d17')
+
+        [(name, _, using, _)] = self._policies('d17', 'docs')
+        self.assertEqual(name, 'members_only')
+        self.assertIn('d17.member_names', using)
+
+    def test_clone_schema_refuses_a_policy_that_would_still_read_the_source(self):
+        """A clone whose policy would still read the source schema is refused, not finished.
+
+        A source table named like a catalogue relation is hidden by pg_catalog when the policy is read, so it
+        comes out qualified with the source schema and the clone's policy would read the source tenant's table.
+        The source schema's name needs quoting: pg_identify_object() returns schema names quoted.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s16-hyphen')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s16-hyphen.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE "s16-hyphen".pg_class (name text)')
+            cursor.execute('CREATE TABLE "s16-hyphen".docs (id int, owner text)')
+            cursor.execute('ALTER TABLE "s16-hyphen".docs ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY members_only ON "s16-hyphen".docs USING (owner IN (SELECT name FROM "s16-hyphen".pg_class))')
+
+        with self.assertRaisesMessage(Exception, 'still refer to objects in source schema'):
+            CloneSchema().clone_schema(base_schema_name='s16-hyphen', new_schema_name='d16')
+        self.assertFalse(schema_exists('d16'))
+
+    def test_clone_schema_functions_search_the_clone_not_the_source(self):
+        """A function pinned to the source schema with SET search_path is pinned to the clone instead.
+
+        Otherwise the clone's function, and every view, default or policy using it, reads the source tenant's
+        tables. Other schemas in the path are kept, in order, and schema names that need quoting work. A routine
+        hardened with an empty search_path is left alone.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s18-hyphen')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s18-hyphen.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE "s18-hyphen".notes (body text)')
+            cursor.execute("INSERT INTO \"s18-hyphen\".notes VALUES ('source secret')")
+            cursor.execute('CREATE FUNCTION "s18-hyphen".all_notes() RETURNS SETOF text LANGUAGE sql '
+                           'SET search_path = "s18-hyphen", public AS $$ SELECT body FROM notes $$')
+            cursor.execute('CREATE FUNCTION "s18-hyphen".note_count(n int) RETURNS bigint LANGUAGE plpgsql '
+                           'SET search_path = pg_catalog, "s18-hyphen" '
+                           'AS $$ BEGIN RETURN (SELECT count(*) + n FROM notes); END $$')
+            cursor.execute('CREATE PROCEDURE "s18-hyphen".add_note(b text) LANGUAGE sql '
+                           'SET search_path = "s18-hyphen" AS $$ INSERT INTO notes VALUES (b) $$')
+            cursor.execute('CREATE FUNCTION "s18-hyphen".hardened() RETURNS int LANGUAGE sql '
+                           "SET search_path = '' AS $$ SELECT 1 $$")
+
+        CloneSchema().clone_schema(base_schema_name='s18-hyphen', new_schema_name='d18')
+
+        with connection.cursor() as cursor:
+            cursor.execute("""SELECT p.proname, p.proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                              WHERE n.nspname = 'd18' ORDER BY p.proname""")
+            self.assertEqual(cursor.fetchall(), [
+                ('add_note', ['search_path=d18']),
+                ('all_notes', ['search_path=d18, public']),
+                ('hardened', ['search_path=""']),
+                ('note_count', ['search_path=pg_catalog, d18']),
+            ])
+            cursor.execute("INSERT INTO \"s18-hyphen\".notes VALUES ('added to the source after the clone')")
+            cursor.execute('SELECT * FROM d18.all_notes()')
+            self.assertEqual(cursor.fetchall(), [('source secret',)])
+            cursor.execute("CALL d18.add_note('clone note')")
+            cursor.execute('SELECT * FROM d18.notes ORDER BY body')
+            self.assertEqual(cursor.fetchall(), [('clone note',), ('source secret',)])
+            cursor.execute('SELECT count(*) FROM "s18-hyphen".notes')
+            self.assertEqual(cursor.fetchone(), (2,))
+
+    def test_clone_schema_routines_bind_to_the_clone_when_created(self):
+        """What Postgres binds when a routine is created binds to the clone's objects, not the source's.
+
+        That is SQL-standard bodies (BEGIN ATOMIC and RETURN), argument defaults and an aggregate's transition
+        function: none of them looks at the search path again when called. A function calling one created after
+        it is cloned too. An unqualified name in a routine finds the clone's object even when public has one of
+        the same name, while a name only public has still finds public's. A routine taking one of the schema's own
+        types keeps its privileges and comment, and one taking or returning a view's row type is cloned too, as is
+        an aggregate whose sort operator is in public.
+        """
+        self.addCleanup(self._drop_public_functions)
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s21-hyphen')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s21-hyphen.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE "s21-hyphen".notes (body text)')
+            cursor.execute("INSERT INTO \"s21-hyphen\".notes VALUES ('source secret')")
+            cursor.execute('CREATE FUNCTION "s21-hyphen".atomic_count() RETURNS bigint LANGUAGE sql '
+                           'BEGIN ATOMIC SELECT count(*) FROM "s21-hyphen".notes; END')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".return_count() RETURNS bigint LANGUAGE sql '
+                           'RETURN (SELECT count(*) FROM "s21-hyphen".notes)')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".with_default(n bigint DEFAULT "s21-hyphen".atomic_count()) '
+                           'RETURNS bigint LANGUAGE sql RETURN n')
+            # Replacing it moves its pg_proc row after with_default's, which needs it to exist when created.
+            cursor.execute('CREATE OR REPLACE FUNCTION "s21-hyphen".atomic_count() RETURNS bigint LANGUAGE sql '
+                           'BEGIN ATOMIC SELECT count(*) FROM "s21-hyphen".notes; END')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".add_up(acc bigint, x bigint) RETURNS bigint LANGUAGE sql '
+                           'RETURN acc + x')
+            cursor.execute('CREATE AGGREGATE "s21-hyphen".total(bigint) (sfunc = "s21-hyphen".add_up, stype = bigint)')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".z_callee() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".a_caller() RETURNS int LANGUAGE sql '
+                           'AS $$ SELECT "s21-hyphen".z_callee() $$')
+            cursor.execute('CREATE TYPE "s21-hyphen".mood AS ENUM (\'happy\', \'sad\')')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".is_happy(m "s21-hyphen".mood) RETURNS boolean LANGUAGE sql '
+                           "RETURN m = 'happy'")
+            cursor.execute('COMMENT ON FUNCTION "s21-hyphen".is_happy("s21-hyphen".mood) IS \'mood check\'')
+            cursor.execute("CREATE FUNCTION public.dt_clone_test_helper() RETURNS text LANGUAGE sql RETURN 'public'")
+            cursor.execute("CREATE FUNCTION public.dt_clone_test_public_only() RETURNS text LANGUAGE sql "
+                           "RETURN 'public only'")
+            cursor.execute("CREATE FUNCTION \"s21-hyphen\".dt_clone_test_helper() RETURNS text LANGUAGE sql RETURN 'tenant'")
+            cursor.execute('CREATE FUNCTION "s21-hyphen".helped() RETURNS text LANGUAGE sql '
+                           'BEGIN ATOMIC SELECT "s21-hyphen".dt_clone_test_helper() || public.dt_clone_test_public_only(); END')
+            # Replacing it moves its pg_proc row after helped's, so helped is created first, when public already
+            # has a function of that name and the clone does not yet.
+            cursor.execute("CREATE OR REPLACE FUNCTION \"s21-hyphen\".dt_clone_test_helper() RETURNS text LANGUAGE sql "
+                           "RETURN 'tenant'")
+            cursor.execute('CREATE VIEW "s21-hyphen".note_view AS SELECT body FROM "s21-hyphen".notes')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".body_of(n "s21-hyphen".note_view) RETURNS text LANGUAGE sql '
+                           'RETURN n.body')
+            cursor.execute('CREATE FUNCTION "s21-hyphen".viewed() RETURNS SETOF "s21-hyphen".note_view '
+                           'LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT * FROM note_view; END $$')
+            cursor.execute('CREATE FUNCTION public.dt_clone_test_gt(bigint, bigint) RETURNS boolean LANGUAGE sql '
+                           'RETURN $1 > $2')
+            cursor.execute('CREATE OPERATOR public.>>> (leftarg = bigint, rightarg = bigint, '
+                           'function = public.dt_clone_test_gt)')
+            cursor.execute('CREATE AGGREGATE "s21-hyphen".biggest(bigint) '
+                           '(sfunc = "s21-hyphen".add_up, stype = bigint, sortop = OPERATOR(public.>>>))')
+
+        CloneSchema().clone_schema(base_schema_name='s21-hyphen', new_schema_name='d21')
+
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO \"s21-hyphen\".notes VALUES ('added to the source after the clone')")
+            cursor.execute('SELECT d21.atomic_count(), d21.return_count(), d21.with_default(), d21.a_caller()')
+            self.assertEqual(cursor.fetchone(), (1, 1, 1, 1))
+            cursor.execute("SELECT aggtransfn::regprocedure::text FROM pg_aggregate "
+                           "WHERE aggfnoid = 'd21.total(bigint)'::regprocedure")
+            self.assertEqual(cursor.fetchone(), ('d21.add_up(bigint,bigint)',))
+            cursor.execute("SELECT d21.helped(), d21.is_happy('happy'), "
+                           "obj_description('d21.is_happy(d21.mood)'::regprocedure, 'pg_proc')")
+            self.assertEqual(cursor.fetchone(), ('tenantpublic only', True, 'mood check'))
+            cursor.execute('SELECT d21.body_of(v) FROM d21.note_view v')
+            self.assertEqual(cursor.fetchall(), [('source secret',)])
+            cursor.execute("SELECT 'd21.viewed()'::regprocedure IS NOT NULL, "
+                           "'d21.biggest(bigint)'::regprocedure IS NOT NULL")
+            self.assertEqual(cursor.fetchone(), (True, True))
+
+    @staticmethod
+    def _drop_public_functions():
+        with connection.cursor() as cursor:
+            cursor.execute('DROP OPERATOR IF EXISTS public.>>> (bigint, bigint) CASCADE')
+            cursor.execute('DROP FUNCTION IF EXISTS public.dt_clone_test_helper(), public.dt_clone_test_public_only(), '
+                           'public.dt_clone_test_gt(bigint, bigint) CASCADE')
+
+    def test_clone_schema_views_keep_their_security_options(self):
+        """Views keep security_invoker, security_barrier and check_option.
+
+        Without security_invoker a view checks row-level security as its owner, usually a superuser or the table
+        owner, so it would show every row.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s19')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s19.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE s19.docs (id int, owner text)')
+            cursor.execute('CREATE VIEW s19.invoker WITH (security_invoker = true) AS SELECT * FROM s19.docs')
+            cursor.execute('CREATE VIEW s19.barrier WITH (security_barrier) AS SELECT * FROM s19.docs')
+            cursor.execute('CREATE VIEW s19.checked AS SELECT * FROM s19.docs WHERE id > 0 WITH LOCAL CHECK OPTION')
+            cursor.execute('CREATE VIEW s19.plain AS SELECT * FROM s19.docs')
+
+        CloneSchema().clone_schema(base_schema_name='s19', new_schema_name='d19')
+
+        with connection.cursor() as cursor:
+            cursor.execute("""SELECT c.relname, c.reloptions FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                              WHERE n.nspname = 'd19' AND c.relkind = 'v' ORDER BY c.relname""")
+            self.assertEqual(cursor.fetchall(), [
+                ('barrier', ['security_barrier=true']),
+                ('checked', ['check_option=local']),
+                ('invoker', ['security_invoker=true']),
+                ('plain', None),
+            ])
+
+    def test_clone_schema_policies_when_the_clone_name_ends_with_the_source_name(self):
+        """A clone named like its source with a prefix (``demo15`` to ``mydemo15``) gets its policies.
+
+        Rewriting the source schema's name in the CREATE POLICY text would also rewrite the clone's own name in it.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='demo15')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='demo15.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE demo15.members (name text)')
+            cursor.execute('CREATE TABLE demo15.docs (id int, owner text)')
+            cursor.execute('ALTER TABLE demo15.docs ENABLE ROW LEVEL SECURITY')
+            cursor.execute('CREATE POLICY members_only ON demo15.docs USING (owner IN (SELECT name FROM demo15.members))')
+
+        CloneSchema().clone_schema(base_schema_name='demo15', new_schema_name='mydemo15')
+
+        [(name, _, using, _)] = self._policies('mydemo15', 'docs')
+        self.assertEqual(name, 'members_only')
+        self.assertIn('mydemo15.members', using)
+        self.assertNotIn(' demo15.members', using)
 
     def test_clone_schema_keeps_unique_constraint_names(self):
         """A clone's unique constraints carry their source's names.

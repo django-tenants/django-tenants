@@ -1167,6 +1167,9 @@ DECLARE
   sq_server_version_num integer;
   bWindows         boolean;
   arec             RECORD;
+  policydefs       text[];
+  routinedefs      text[] := ARRAY[]::text[];
+  routinesleft     text[];
   cntables         integer;
   cnt              integer;
   cnt1             integer;
@@ -3084,7 +3087,9 @@ BEGIN
     -- SET search_path = '';
     -- Issue#126: concatenate public with the source schema to pick up public stuff...
     -- EXECUTE 'SET search_path = ' || quote_ident(source_schema) ;
-    spath_tmp = 'SET search_path = ' || quote_ident(source_schema) || ', public';
+    -- Only the source schema, so that the deparsed routines name anything in public as public.x: they are
+    -- created with only the clone in the search path, where an unqualified name must not reach public.
+    spath_tmp = 'SET search_path = ' || quote_ident(source_schema);
     EXECUTE spath_tmp;
     SELECT setting INTO v_dummy FROM pg_settings WHERE name = 'search_path';
     -- RAISE WARNING 'DEBUGGGG: search_path changed to source schema + public:%', v_dummy;
@@ -3120,7 +3125,7 @@ BEGIN
           IF bDebug THEN RAISE NOTICE 'DEBUG: %', dest_qry; END IF;
           lastsql = dest_qry;
           IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
-          EXECUTE lastsql;
+          routinedefs := routinedefs || lastsql;
           lastsql = '';
 
           -- Issue#91 Fix
@@ -3136,7 +3141,7 @@ BEGIN
           END IF;
           lastsql = dest_qry;
           IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
-          EXECUTE lastsql;
+          routinedefs := routinedefs || lastsql;
           lastsql = '';
         END IF;
       END LOOP;
@@ -3153,7 +3158,7 @@ BEGIN
         ELSE
           lastsql = dest_qry;
           IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
-          EXECUTE lastsql;
+          routinedefs := routinedefs || lastsql;
           lastsql = '';
         END IF;
       END LOOP;
@@ -3190,7 +3195,9 @@ BEGIN
           || CASE WHEN format_type(a.aggtranstype, NULL) = 'double precision[]' THEN 'float8[]' ELSE format_type(a.aggtranstype, NULL) END
           || CASE
               WHEN op.oprname IS NULL THEN ''
-              ELSE ', sortop = ' || op.oprname
+              -- Qualified: the aggregates are created with only the clone in the search path.
+              ELSE ', sortop = OPERATOR(' || CASE WHEN op.oprnamespace = src_oid THEN quote_ident(dest_schema)
+                                                  ELSE (SELECT quote_ident(opn.nspname) FROM pg_namespace opn WHERE opn.oid = op.oprnamespace) END || '.' || op.oprname || ')'
             END
           || CASE
               WHEN a.agginitval IS NULL THEN ''
@@ -3208,7 +3215,7 @@ BEGIN
         ELSE
           lastsql = dest_qry;
           IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
-          EXECUTE lastsql;
+          routinedefs := routinedefs || lastsql;
           lastsql = '';
         END IF;
 
@@ -3240,7 +3247,9 @@ BEGIN
           || CASE WHEN format_type(a.aggtranstype, NULL) = 'double precision[]' THEN 'float8[]' ELSE format_type(a.aggtranstype, NULL) END
           || CASE
               WHEN op.oprname IS NULL THEN ''
-              ELSE ', sortop = ' || op.oprname
+              -- Qualified: the aggregates are created with only the clone in the search path.
+              ELSE ', sortop = OPERATOR(' || CASE WHEN op.oprnamespace = src_oid THEN quote_ident(dest_schema)
+                                                  ELSE (SELECT quote_ident(opn.nspname) FROM pg_namespace opn WHERE opn.oid = op.oprnamespace) END || '.' || op.oprname || ')'
             END
           || CASE
               WHEN a.agginitval IS NULL THEN ''
@@ -3258,13 +3267,45 @@ BEGIN
         ELSE
           lastsql = dest_qry;
           IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
-          EXECUTE lastsql;
+          routinedefs := routinedefs || lastsql;
           lastsql = '';
         END IF;
 
       END LOOP;
       RAISE NOTICE '   FUNCTIONS cloned: %', LPAD(cnt::text, 5, ' ');
     END IF;
+
+    -- The routines were deparsed with just the source schema in the search path, so names in them that resolve
+    -- there come out unqualified. Create them with just the clone in it instead: whatever Postgres binds at CREATE
+    -- time (SQL-standard BEGIN ATOMIC and RETURN bodies, argument defaults, argument and result types, an
+    -- aggregate's transition function) then binds to the clone's objects, not the source tenant's. Bodies kept
+    -- as strings are not checked, as pg_dump does, so one routine may call another created after it. What is
+    -- bound at CREATE time must already exist, and the routines come in no particular order, so a statement that
+    -- fails is tried again after the others. What still fails, such as a routine taking or returning a view's
+    -- row type, is tried again once the views exist.
+    IF NOT bDDLOnly THEN
+      spath_tmp := current_setting('check_function_bodies');
+      PERFORM set_config('search_path', quote_ident(dest_schema), true);
+      PERFORM set_config('check_function_bodies', 'off', true);
+      LOOP
+        routinesleft := ARRAY[]::text[];
+        FOREACH lastsql IN ARRAY routinedefs
+        LOOP
+          IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+          BEGIN
+            EXECUTE lastsql;
+          EXCEPTION WHEN OTHERS THEN
+            routinesleft := routinesleft || lastsql;
+          END;
+        END LOOP;
+        EXIT WHEN cardinality(routinesleft) = cardinality(routinedefs);
+        routinedefs := routinesleft;
+        EXIT WHEN cardinality(routinedefs) = 0;
+      END LOOP;
+      lastsql = '';
+      PERFORM set_config('check_function_bodies', spath_tmp, true);
+    END IF;
+
 
   -- Create views
   action := 'Views';
@@ -3329,12 +3370,15 @@ BEGIN
          AND d.deptype IN ('n', 'i')
          AND v.oid <> views.viewname
     )
-    SELECT tablename, viewname, owner, format('CREATE OR REPLACE%s VIEW %s AS%s',
+    -- pg_get_viewdef() leaves out the view's options, and without security_invoker or security_barrier the
+    -- clone's view would stop applying the reader's row-level security, so carry them over with WITH (...).
+    SELECT tablename, viewname, owner, format('CREATE OR REPLACE%s VIEW %s%s AS%s',
                   CASE WHEN is_materialized
                        THEN ' MATERIALIZED'
                        ELSE ''
                   END,
                   viewname,
+                  COALESCE(' WITH (' || array_to_string((SELECT vc.reloptions FROM pg_class vc WHERE vc.oid = viewname), ', ') || ')', ''),
                   pg_get_viewdef(viewname))
     FROM views
     -- Issue#140
@@ -3528,6 +3572,82 @@ BEGIN
   RAISE NOTICE 'Deferrd VIEWS cloned:%', LPAD(cnt::text, 5, ' ');
   END IF;
 
+  -- Create the routines that needed a view or materialized view to exist; when a round makes no progress the
+  -- first failure is raised. With data copied, materialized views are only created with the rows, so a routine
+  -- taking or returning one's row type cannot be cloned.
+  action := 'Functions needing views';
+  IF NOT bDDLOnly AND cardinality(routinedefs) > 0 THEN
+    spath_tmp := current_setting('check_function_bodies');
+    PERFORM set_config('search_path', quote_ident(dest_schema), true);
+    PERFORM set_config('check_function_bodies', 'off', true);
+    LOOP
+      routinesleft := ARRAY[]::text[];
+      FOREACH lastsql IN ARRAY routinedefs
+      LOOP
+        IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+        BEGIN
+          EXECUTE lastsql;
+        EXCEPTION WHEN OTHERS THEN
+          routinesleft := routinesleft || lastsql;
+        END;
+      END LOOP;
+      EXIT WHEN cardinality(routinesleft) = 0;
+      IF cardinality(routinesleft) = cardinality(routinedefs) THEN
+        lastsql := routinesleft[1];
+        EXECUTE lastsql;
+      END IF;
+      routinedefs := routinesleft;
+    END LOOP;
+    lastsql = '';
+    PERFORM set_config('check_function_bodies', spath_tmp, true);
+  END IF;
+
+  -- A routine pinned to the source schema with SET search_path keeps that setting when cloned, so the clone's
+  -- routine, and every view, default and policy using it, would read the source tenant's tables. Pin it to the
+  -- clone instead, keeping the path's other schemas in order. Each element is stored quoted as quote_ident()
+  -- quotes it. With an empty search_path the signature comes out fully qualified, naming just this routine.
+  PERFORM set_config('search_path', '', true);
+  FOR arec IN
+      SELECT p.oid::regprocedure::text AS signature,
+             (SELECT string_agg(CASE WHEN btrim(m.elem[1]) = quote_ident(source_schema)
+                                     THEN quote_ident(dest_schema) ELSE btrim(m.elem[1]) END, ', ' ORDER BY m.n)
+              FROM regexp_matches(substr(cfg.setting, 13), '"(?:[^"]|"")*"|[^,\s][^,]*', 'g') WITH ORDINALITY AS m(elem, n)) AS new_path
+      FROM pg_proc p, unnest(p.proconfig) AS cfg(setting)
+      WHERE p.pronamespace = CASE WHEN bDDLOnly THEN src_oid
+                                  ELSE (SELECT dn.oid FROM pg_namespace dn WHERE dn.nspname = dest_schema) END
+        AND cfg.setting LIKE 'search\_path=%'
+        AND EXISTS (SELECT FROM regexp_matches(substr(cfg.setting, 13), '"(?:[^"]|"")*"|[^,\s][^,]*', 'g') AS s(elem)
+                    WHERE btrim(s.elem[1]) = quote_ident(source_schema))
+  LOOP
+    IF bDDLOnly AND left(arec.signature, length(quote_ident(source_schema)) + 1) = quote_ident(source_schema) || '.' THEN
+      arec.signature := quote_ident(dest_schema) || substr(arec.signature, length(quote_ident(source_schema)) + 1);
+    END IF;
+    lastsql = 'ALTER ' || CASE WHEN is_prokind THEN 'ROUTINE ' ELSE 'FUNCTION ' END || arec.signature
+              || ' SET search_path TO ' || arec.new_path;
+    IF bDDLOnly THEN
+      RAISE INFO '%;', lastsql;
+    ELSE
+      IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+      EXECUTE lastsql;
+    END IF;
+    lastsql = '';
+  END LOOP;
+
+  -- Refuse a clone whose routines Postgres has still bound to source objects: such a routine, called from the
+  -- clone's views, defaults or policies, would read the source tenant's data. pg_identify_object() returns
+  -- schema names quoted, so compare them with quote_ident(source_schema).
+  IF NOT bDDLOnly THEN
+    SELECT string_agg(DISTINCT p.oid::regprocedure::text, ', ') INTO buffer
+    FROM pg_proc p
+    JOIN pg_namespace pn ON pn.oid = p.pronamespace
+    JOIN pg_depend d ON d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid
+    WHERE pn.nspname = dest_schema
+      AND (pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0)).schema = quote_ident(source_schema);
+    IF buffer IS NOT NULL THEN
+      RAISE EXCEPTION 'Cloned routines % still refer to objects in source schema %; refusing to finish the clone.', buffer, source_schema;
+    END IF;
+  END IF;
+
   -- Issue 90 Move create functions to before views
 
   -- Issue#111: forces us to defer triggers til after we populate the tables, just like we did with FKeys (Issue#78).
@@ -3563,100 +3683,7 @@ BEGIN
   RAISE NOTICE '    RULES    cloned: %', LPAD(cnt::text, 5, ' ');
 
 
-  -- MV: Create Policies
-  -- Fixes Issue#66 Implement Security policies for RLS
-  action := 'Policies';
-  rc = 33;
-  IF bDebug THEN RAISE NOTICE 'DEBUG: Section=%',action; END IF;
-  cnt := 0;
-  -- #106 Handle 9.6 which doesn't have "permissive"
-  IF sq_server_version_num > 90624 THEN
-    FOR arec IN
-      -- Issue#78 FIX: handle case-sensitive names with quote_ident() on policy, tablename
-      -- Issue#113 FIX: quote_ident() the policy name and handle case where qual is null (INSERT policies)
-      -- SELECT schemaname as schemaname, tablename as tablename, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' AS ' || permissive || ' FOR ' || cmd || ' TO '
-      -- ||  array_to_string(roles, ',', '*') || ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' ) || ')'
-      -- || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
-      -- FROM pg_policies WHERE schemaname = quote_ident(source_schema) ORDER BY policyname
-      SELECT schemaname as schemaname, tablename as tablename, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' AS ' || permissive || ' FOR ' || cmd || ' TO '
-      ||  array_to_string(roles, ',', '*') || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
-      || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
-      -- Issue#140
-      -- FROM pg_policies WHERE schemaname = quote_ident(source_schema) ORDER BY policyname
-      FROM pg_policies WHERE schemaname = source_schema ORDER BY policyname
-    LOOP
-      cnt := cnt + 1;
-      IF bDDLOnly THEN
-        RAISE INFO '%', arec.definition;
-      ELSE
-        IF bDebug THEN RAISE NOTICE 'DEBUG: policiesA - %', arec.definition; END IF;
-        lastsql = arec.definition;
-        IF bDebugExec THEN RAISE NOTICE 'EXEC3: %', lastsql; END IF;
-        EXECUTE lastsql;
-        lastsql = '';
-      END IF;
-
-      -- Issue#76: Enable row security if indicated
-      -- Issue#140
-      -- SELECT c.relrowsecurity INTO abool FROM pg_class c, pg_namespace n where n.nspname = quote_ident(arec.schemaname) AND n.oid = c.relnamespace AND c.relname = quote_ident(arec.tablename) and c.relkind = 'r';
-      SELECT c.relrowsecurity INTO abool FROM pg_class c, pg_namespace n where n.nspname = arec.schemaname AND n.oid = c.relnamespace AND c.relname = quote_ident(arec.tablename) and c.relkind = 'r';
-      IF abool THEN
-        -- Issue#140
-        -- lastsql = 'ALTER TABLE ' || dest_schema || '.' || arec.tablename || ' ENABLE ROW LEVEL SECURITY;';
-        lastsql = 'ALTER TABLE ' || quote_ident(dest_schema) || '.' || arec.tablename || ' ENABLE ROW LEVEL SECURITY;';
-        IF bDDLOnly THEN
-          RAISE INFO '%', lastsql;
-          lastsql = '';
-        ELSE
-          IF bDebug THEN RAISE NOTICE 'DEBUG: policiesB - %', arec.definition; END IF;
-          IF bDebugExec THEN RAISE NOTICE 'EXEC4: %', lastsql; END IF;
-          EXECUTE lastsql;
-          lastsql = '';
-        END IF;
-      END IF;
-    END LOOP;
-  ELSE
-    -- handle 9.6 versions
-    FOR arec IN
-      -- Issue#78 FIX: handle case-sensitive names with quote_ident() on policy, tablename
-      -- Issue#113 FIX: quote_ident() the policy name and handle case where qual is null (INSERT policies)
-      -- SELECT schemaname as schemaname, tablename as tablename, 'CREATE POLICY ' || policyname || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' FOR ' || cmd || ' TO '
-      -- ||  array_to_string(roles, ',', '*') || ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' ) || ')'
-      -- || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
-      -- FROM pg_policies WHERE schemaname = quote_ident(source_schema) ORDER BY policyname
-      SELECT schemaname as schemaname, tablename as tablename, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' FOR ' || cmd || ' TO '
-      ||  array_to_string(roles, ',', '*') || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
-      || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
-      FROM pg_policies WHERE schemaname = quote_ident(source_schema) ORDER BY policyname
-    LOOP
-      cnt := cnt + 1;
-      IF bDDLOnly THEN
-        RAISE INFO '%', arec.definition;
-      ELSE
-        lastsql = arec.definition;
-        IF bDebugExec THEN RAISE NOTICE 'EXEC1: %', lastsql; END IF;
-        EXECUTE lastsql;
-        lastsql = '';
-      END IF;
-
-      -- Issue#76: Enable row security if indicated
-      SELECT c.relrowsecurity INTO abool FROM pg_class c, pg_namespace n where n.nspname = quote_ident(arec.schemaname) AND n.oid = c.relnamespace AND c.relname = quote_ident(arec.tablename) and c.relkind = 'r';
-      IF abool THEN
-        -- Issue#140
-        -- buffer = 'ALTER TABLE ' || dest_schema || '.' || arec.tablename || ' ENABLE ROW LEVEL SECURITY;';
-        buffer = 'ALTER TABLE ' || quote_ident(dest_schema) || '.' || arec.tablename || ' ENABLE ROW LEVEL SECURITY;';
-        IF bDDLOnly THEN
-          RAISE INFO '%', buffer;
-        ELSE
-          lastsql = buffer;
-          IF bDebugExec THEN RAISE NOTICE 'EXEC2: %', lastsql; END IF;
-          EXECUTE lastsql;
-          lastsql = '';
-        END IF;
-      END IF;
-    END LOOP;
-  END IF;
-  RAISE NOTICE '    POLICIES cloned: %', LPAD(cnt::text, 5, ' ');
+  -- Policies are created after the rows are copied, with row-level security: see 'Policies' below.
 
 
   -- MJV Fixed #62 for comments (PASS 1)
@@ -3760,7 +3787,8 @@ BEGIN
     SELECT 'COMMENT ON ' || CASE WHEN p.prokind = 'f' THEN 'FUNCTION ' WHEN p.prokind = 'p' THEN 'PROCEDURE ' WHEN p.prokind = 'a' THEN 'AGGREGATE ' END ||
     -- Issue#140
     -- dest_schema || '.' || p.proname || ' (' || oidvectortypes(p.proargtypes) || ')'
-    quote_ident(dest_schema) || '.' || p.proname || ' (' || oidvectortypes(p.proargtypes) || ')'
+    -- The clone's routines take the clone's own types, so name a source-schema argument type by its clone twin.
+    quote_ident(dest_schema) || '.' || quote_ident(p.proname) || ' (' || COALESCE((SELECT string_agg(format_type(COALESCE(dt.oid, a.typ), NULL), ', ' ORDER BY a.n) FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS a(typ, n) LEFT JOIN pg_type st ON st.oid = a.typ AND st.typnamespace = p.pronamespace LEFT JOIN pg_type dt ON dt.typname = st.typname AND dt.typnamespace = (SELECT dn.oid FROM pg_namespace dn WHERE dn.nspname = dest_schema)), '') || ')' ||
     -- Issue#74 Fix
     -- ' IS ''' || d.description || ''';' as ddl
     ' IS '   || quote_literal(d.description) || ';' as ddl
@@ -3771,18 +3799,7 @@ BEGIN
     -- WHERE n.nspname = quote_ident(source_schema)
     WHERE n.nspname = source_schema
     UNION
-    -- Issue#140
-    -- SELECT 'COMMENT ON POLICY ' || p1.policyname || ' ON ' || dest_schema || '.' || p1.tablename ||
-    SELECT 'COMMENT ON POLICY ' || p1.policyname || ' ON ' || quote_ident(dest_schema) || '.' || p1.tablename ||
-    -- Issue#74 Fix
-    -- ' IS ''' || d.description || ''';' as ddl
-    ' IS '   || quote_literal(d.description) || ';' as ddl
-    FROM pg_policies p1, pg_policy p2, pg_class c, pg_namespace n, pg_description d
-    WHERE p1.schemaname = n.nspname AND p1.tablename = c.relname AND n.oid = c.relnamespace
-      -- Issue#140
-      -- AND c.relkind in ('r','p') AND p1.policyname = p2.polname AND d.objoid = p2.oid AND p1.schemaname = quote_ident(source_schema)
-      AND c.relkind in ('r','p') AND p1.policyname = p2.polname AND d.objoid = p2.oid AND p1.schemaname = source_schema
-    UNION
+    -- Policy comments are copied with the policies, which are created after the rows.
     -- Issue#140
     -- SELECT 'COMMENT ON DOMAIN ' || dest_schema || '.' || t.typname ||
     SELECT 'COMMENT ON DOMAIN ' || quote_ident(dest_schema) || '.' || t.typname ||
@@ -3840,7 +3857,8 @@ BEGIN
       AND n.nspname = quote_ident(source_schema) COLLATE pg_catalog.default AND pg_catalog.obj_description(c.oid, 'pg_collation') IS NOT NULL
     UNION
     SELECT 'COMMENT ON ' || CASE WHEN proisagg THEN 'AGGREGATE ' ELSE 'FUNCTION ' END ||
-    dest_schema || '.' || p.proname || ' (' || oidvectortypes(p.proargtypes) || ')'
+    -- The clone's routines take the clone's own types, so name a source-schema argument type by its clone twin.
+    quote_ident(dest_schema) || '.' || quote_ident(p.proname) || ' (' || COALESCE((SELECT string_agg(format_type(COALESCE(dt.oid, a.typ), NULL), ', ' ORDER BY a.n) FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS a(typ, n) LEFT JOIN pg_type st ON st.oid = a.typ AND st.typnamespace = p.pronamespace LEFT JOIN pg_type dt ON dt.typname = st.typname AND dt.typnamespace = (SELECT dn.oid FROM pg_namespace dn WHERE dn.nspname = dest_schema)), '') || ')' ||
     -- Issue#74 Fix
     -- ' IS ''' || d.description || ''';' as ddl
     ' IS '   || quote_literal(d.description) || ';' as ddl
@@ -3849,14 +3867,7 @@ BEGIN
     JOIN pg_description d ON (d.objoid = p.oid)
     WHERE n.nspname = quote_ident(source_schema)
     UNION
-    SELECT 'COMMENT ON POLICY ' || p1.policyname || ' ON ' || dest_schema || '.' || p1.tablename ||
-    -- Issue#74 Fix
-    -- ' IS ''' || d.description || ''';' as ddl
-    ' IS '   || quote_literal(d.description) || ';' as ddl
-    FROM pg_policies p1, pg_policy p2, pg_class c, pg_namespace n, pg_description d
-    WHERE p1.schemaname = n.nspname AND p1.tablename = c.relname AND n.oid = c.relnamespace
-      AND c.relkind in ('r','p') AND p1.policyname = p2.polname AND d.objoid = p2.oid AND p1.schemaname = quote_ident(source_schema)
-    UNION
+    -- Policy comments are copied with the policies, which are created after the rows.
     SELECT 'COMMENT ON DOMAIN ' || dest_schema || '.' || t.typname ||
     -- Issue#74 Fix
     -- ' IS ''' || d.description || ''';' as ddl
@@ -4233,7 +4244,8 @@ BEGIN
       -- Issue#78 FIX: handle case-sensitive names with quote_ident() on rp.routine_name
       -- Issue#131: do the same for schema/owners
       -- SELECT 'GRANT ' || rp.privilege_type || ' ON ' || COALESCE(r.routine_type, 'FUNCTION') || ' ' || quote_ident(dest_schema) || '.' || quote_ident(rp.routine_name) || ' (' || pg_get_function_identity_arguments(p.oid) || ') TO ' || string_agg(distinct rp.grantee, ',') || ';' as func_dcl
-      SELECT 'GRANT ' || rp.privilege_type || ' ON ' || COALESCE(r.routine_type, 'FUNCTION') || ' ' || quote_ident(dest_schema) || '.' || quote_ident(rp.routine_name) || ' (' || pg_get_function_identity_arguments(p.oid) || ') TO "' || string_agg(distinct rp.grantee, '","') || '";' as func_dcl
+      -- The clone's routines take the clone's own types, so name a source-schema argument type by its clone twin.
+      SELECT 'GRANT ' || rp.privilege_type || ' ON ' || COALESCE(r.routine_type, 'FUNCTION') || ' ' || quote_ident(dest_schema) || '.' || quote_ident(rp.routine_name) || ' (' || COALESCE((SELECT string_agg(format_type(COALESCE(dt.oid, a.typ), NULL), ', ' ORDER BY a.n) FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS a(typ, n) LEFT JOIN pg_type st ON st.oid = a.typ AND st.typnamespace = p.pronamespace LEFT JOIN pg_type dt ON dt.typname = st.typname AND dt.typnamespace = (SELECT dn.oid FROM pg_namespace dn WHERE dn.nspname = dest_schema)), '') || ') TO "' || string_agg(distinct rp.grantee, '","') || '";' as func_dcl
       FROM information_schema.routine_privileges rp, information_schema.routines r, pg_proc p, pg_namespace n
       -- Issue#140
       -- WHERE rp.routine_schema = quote_ident(source_schema)
@@ -4244,7 +4256,7 @@ BEGIN
         AND rp.routine_schema = n.nspname
         AND n.oid = p.pronamespace
         AND p.proname = r.routine_name
-      GROUP BY rp.privilege_type, r.routine_type, rp.routine_name, pg_get_function_identity_arguments(p.oid)
+      GROUP BY rp.privilege_type, r.routine_type, rp.routine_name, p.oid
     LOOP
       BEGIN
         cnt := cnt + 1;
@@ -4440,6 +4452,147 @@ BEGIN
          IF bDebugExec THEN RAISE NOTICE 'EXEC: %', tblelement; END IF;
          EXECUTE tblelement;
      END IF;
+  END LOOP;
+
+  -- MV: Create Policies
+  -- They are created after the rows are copied: in DATA mode the materialized views a policy may read do not
+  -- exist until then.
+  -- Fixes Issue#66 Implement Security policies for RLS
+  action := 'Policies';
+  rc = 33;
+  IF bDebug THEN RAISE NOTICE 'DEBUG: Section=%',action; END IF;
+  cnt := 0;
+  -- A policy is read with the search path set to the source schema, so pg_policies leaves that schema's tables,
+  -- functions and types unqualified and qualifies every other schema's; it is then created with the search path
+  -- set to the clone's, so those names resolve to the clone's own. Read with an empty search path, as before, it
+  -- named the source schema's tables, and the clone's policy filtered its rows by the source tenant's data.
+  -- Rewriting the text instead (as views and rules do) would also hit the ON clause, string literals and any
+  -- schema whose name merely ends with the source's.
+  -- Role names are quoted: a mixed-case role would otherwise fold to another role's name.
+  -- #106 Handle 9.6 which doesn't have "permissive"
+  v_dummy := current_setting('search_path');
+  PERFORM set_config('search_path', quote_ident(source_schema), true);
+  IF sq_server_version_num > 90624 THEN
+    SELECT COALESCE(array_agg(definition ORDER BY tablename, policyname), ARRAY[]::text[]) INTO policydefs FROM (
+      SELECT tablename, policyname, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' AS ' || permissive || ' FOR ' || cmd || ' TO '
+      || (SELECT string_agg(quote_ident(polrole), ',') FROM unnest(roles) AS polroles(polrole)) || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
+      || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
+      FROM pg_policies WHERE schemaname = source_schema) defs;
+  ELSE
+    -- handle 9.6 versions
+    SELECT COALESCE(array_agg(definition ORDER BY tablename, policyname), ARRAY[]::text[]) INTO policydefs FROM (
+      SELECT tablename, policyname, 'CREATE POLICY ' || quote_ident(policyname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(tablename) || ' FOR ' || cmd || ' TO '
+      || (SELECT string_agg(quote_ident(polrole), ',') FROM unnest(roles) AS polroles(polrole)) || CASE WHEN qual is NULL THEN ' ' ELSE ' USING (' || regexp_replace(qual, E'[\\n\\r]+', ' ', 'g' )  || ')' END
+      || CASE WHEN with_check IS NOT NULL THEN ' WITH CHECK (' ELSE '' END || coalesce(with_check, '') || CASE WHEN with_check IS NOT NULL THEN ');' ELSE ';' END as definition
+      FROM pg_policies WHERE schemaname = source_schema) defs;
+  END IF;
+
+  PERFORM set_config('search_path', quote_ident(dest_schema), true);
+  IF bDDLOnly AND array_length(policydefs, 1) > 0 THEN
+    RAISE INFO 'set search_path = %;', quote_ident(dest_schema);
+  END IF;
+  FOREACH buffer IN ARRAY policydefs
+  LOOP
+    cnt := cnt + 1;
+    IF bDDLOnly THEN
+      RAISE INFO '%', buffer;
+    ELSE
+      IF bDebug THEN RAISE NOTICE 'DEBUG: policies - %', buffer; END IF;
+      lastsql = buffer;
+      IF bDebugExec THEN RAISE NOTICE 'EXEC3: %', lastsql; END IF;
+      EXECUTE lastsql;
+      lastsql = '';
+    END IF;
+  END LOOP;
+  -- A source object that pg_catalog or a temporary table hides from the search path above (a source table
+  -- named pg_class, a source function with a built-in's name and arguments) is read qualified with the source
+  -- schema, and so would stay the source's in the clone. Refuse to finish a clone whose policies still depend on
+  -- anything in the source schema, rather than leave one filtering its rows by another tenant's data.
+  IF bDDLOnly THEN
+    -- Nothing is created, so the dependency check below cannot run: warn on the text instead.
+    FOREACH buffer IN ARRAY policydefs
+    LOOP
+      IF POSITION(quote_ident(source_schema) || '.' IN buffer) > 0 THEN
+        RAISE WARNING 'This policy may still refer to source schema %: %', quote_ident(source_schema), buffer;
+      END IF;
+    END LOOP;
+  ELSE
+    SELECT string_agg(DISTINCT quote_ident(t.relname) || '.' || quote_ident(p.polname), ', ') INTO buffer
+    FROM pg_catalog.pg_policy p
+    JOIN pg_catalog.pg_class t ON t.oid = p.polrelid
+    JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
+    JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_policy'::regclass AND d.objid = p.oid
+    -- pg_identify_object() names the schema of any schema-scoped object: relation, function, type, operator,
+    -- collation, text search configuration and the rest. It returns the name quoted where it needs to be.
+    WHERE tn.nspname = dest_schema AND (pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0)).schema = quote_ident(source_schema);
+    IF buffer IS NOT NULL THEN
+      RAISE EXCEPTION 'Cloned policies % still refer to objects in source schema %; refusing to finish the clone.', buffer, quote_ident(source_schema);
+    END IF;
+  END IF;
+
+  -- Policy comments, now that the policies exist.
+  FOR buffer IN
+    SELECT 'COMMENT ON POLICY ' || quote_ident(p.polname) || ' ON ' || quote_ident(dest_schema) || '.' || quote_ident(c.relname)
+           || ' IS ' || quote_literal(d.description) || ';'
+    FROM pg_catalog.pg_policy p
+    JOIN pg_catalog.pg_class c ON c.oid = p.polrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_catalog.pg_description d ON d.classoid = 'pg_catalog.pg_policy'::regclass AND d.objoid = p.oid AND d.objsubid = 0
+    WHERE n.nspname = source_schema
+    ORDER BY c.relname, p.polname
+  LOOP
+    IF bDDLOnly THEN
+      RAISE INFO '%', buffer;
+    ELSE
+      lastsql = buffer;
+      IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+      EXECUTE lastsql;
+      lastsql = '';
+    END IF;
+  END LOOP;
+
+  -- Row-level security itself is enabled in its own section, after the rows are copied.
+  IF bDDLOnly AND array_length(policydefs, 1) > 0 THEN
+    RAISE INFO 'set search_path = public, %;', quote_ident(dest_schema);
+  END IF;
+  PERFORM set_config('search_path', v_dummy, true);
+  RAISE NOTICE '    POLICIES cloned: %', LPAD(cnt::text, 5, ' ');
+
+  -- Row-level security: enable it, and force it, on each table whose source table has it. This was done from
+  -- inside the policy loop, so a table with row-level security and no policies (which denies every row to all
+  -- but its owner) was left open; and the table was looked up by quote_ident() of its name and as relkind 'r'
+  -- only, so a table whose name needs quoting, or a partitioned table, was left open too. FORCE was never copied.
+  -- It runs after the rows are copied, so that forcing it cannot filter or refuse the copy.
+  action := 'Row Security';
+  IF bDebug THEN RAISE NOTICE 'DEBUG: Section=%',action; END IF;
+  FOR arec IN
+    SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = source_schema AND c.relkind IN ('r', 'p') AND (c.relrowsecurity OR c.relforcerowsecurity)
+    ORDER BY c.relname
+  LOOP
+    IF arec.relrowsecurity THEN
+      buffer := 'ALTER TABLE ' || quote_ident(dest_schema) || '.' || quote_ident(arec.relname) || ' ENABLE ROW LEVEL SECURITY;';
+      IF bDDLOnly THEN
+        RAISE INFO '%', buffer;
+      ELSE
+        lastsql = buffer;
+        IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+        EXECUTE lastsql;
+        lastsql = '';
+      END IF;
+    END IF;
+    IF arec.relforcerowsecurity THEN
+      buffer := 'ALTER TABLE ' || quote_ident(dest_schema) || '.' || quote_ident(arec.relname) || ' FORCE ROW LEVEL SECURITY;';
+      IF bDDLOnly THEN
+        RAISE INFO '%', buffer;
+      ELSE
+        lastsql = buffer;
+        IF bDebugExec THEN RAISE NOTICE 'EXEC: %', lastsql; END IF;
+        EXECUTE lastsql;
+        lastsql = '';
+      END IF;
+    END IF;
   END LOOP;
 
   -- Issue#95 bypass if No ACL specified
