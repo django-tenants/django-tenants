@@ -1336,8 +1336,9 @@ class CloneSchemaTest(BaseTestCase):
         """Views keep security_invoker, security_barrier and check_option.
 
         Without security_invoker a view checks row-level security as its owner, usually a superuser or the table
-        owner, so it would show every row.
+        owner, so it would show every row. security_invoker is new in PostgreSQL 15.
         """
+        has_security_invoker = connection.pg_version >= 150000
         Client = get_tenant_model()
         tenant = Client(schema_name='s19')
         tenant.save()
@@ -1345,7 +1346,8 @@ class CloneSchemaTest(BaseTestCase):
 
         with connection.cursor() as cursor:
             cursor.execute('CREATE TABLE s19.docs (id int, owner text)')
-            cursor.execute('CREATE VIEW s19.invoker WITH (security_invoker = true) AS SELECT * FROM s19.docs')
+            if has_security_invoker:
+                cursor.execute('CREATE VIEW s19.invoker WITH (security_invoker = true) AS SELECT * FROM s19.docs')
             cursor.execute('CREATE VIEW s19.barrier WITH (security_barrier) AS SELECT * FROM s19.docs')
             cursor.execute('CREATE VIEW s19.checked AS SELECT * FROM s19.docs WHERE id > 0 WITH LOCAL CHECK OPTION')
             cursor.execute('CREATE VIEW s19.plain AS SELECT * FROM s19.docs')
@@ -1355,12 +1357,14 @@ class CloneSchemaTest(BaseTestCase):
         with connection.cursor() as cursor:
             cursor.execute("""SELECT c.relname, c.reloptions FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                               WHERE n.nspname = 'd19' AND c.relkind = 'v' ORDER BY c.relname""")
-            self.assertEqual(cursor.fetchall(), [
+            expected = [
                 ('barrier', ['security_barrier=true']),
                 ('checked', ['check_option=local']),
-                ('invoker', ['security_invoker=true']),
                 ('plain', None),
-            ])
+            ]
+            if has_security_invoker:
+                expected.insert(2, ('invoker', ['security_invoker=true']))
+            self.assertEqual(cursor.fetchall(), expected)
 
     def test_clone_schema_policies_when_the_clone_name_ends_with_the_source_name(self):
         """A clone named like its source with a prefix (``demo15`` to ``mydemo15``) gets its policies.
