@@ -115,11 +115,11 @@ $$
         -- Issue#124 Fix
         -- Issue#140
         -- v_insert_ddl = 'INSERT INTO ' || target_schema || '.' || atable || ' (' || v_cols || ') OVERRIDING SYSTEM VALUE ' || 'SELECT ' || v_cols_sel || ' FROM ' || source_schema || '.' || atable || ';';
-        v_insert_ddl = 'INSERT INTO ' || quote_ident(target_schema) || '.' || atable || ' (' || v_cols || ') OVERRIDING SYSTEM VALUE ' || 'SELECT ' || v_cols_sel || ' FROM ' || quote_ident(source_schema) || '.' || atable || ';';
+        v_insert_ddl = 'INSERT INTO ' || quote_ident(target_schema) || '.' || quote_ident(atable) || ' (' || v_cols || ') OVERRIDING SYSTEM VALUE ' || 'SELECT ' || v_cols_sel || ' FROM ' || quote_ident(source_schema) || '.' || quote_ident(atable) || ';';
     ELSE
         -- Issue#140
         -- v_insert_ddl = 'INSERT INTO ' || target_schema || '.' || atable || ' (' || v_cols || ') ' || 'SELECT ' || v_cols_sel || ' FROM ' || source_schema || '.' || atable || ';';
-        v_insert_ddl = 'INSERT INTO ' || quote_ident(target_schema) || '.' || atable || ' (' || v_cols || ') ' || 'SELECT ' || v_cols_sel || ' FROM ' || quote_ident(source_schema) || '.' || atable || ';';
+        v_insert_ddl = 'INSERT INTO ' || quote_ident(target_schema) || '.' || quote_ident(atable) || ' (' || v_cols || ') ' || 'SELECT ' || v_cols_sel || ' FROM ' || quote_ident(source_schema) || '.' || quote_ident(atable) || ';';
 
     END IF;
     RETURN v_insert_ddl;
@@ -269,8 +269,6 @@ $$
     constraintelement text;
     bSkip boolean;
 	  bVerbose boolean := False;
-	  v_cnt1   integer;
-	  v_cnt2   integer;
 	  search_path_old text := '';
 	  search_path_new text := '';
 	  v_partial    boolean;
@@ -510,52 +508,21 @@ $$
       END IF;
     END IF;
     IF bPartition THEN
-      --Issue#17 fix for case-sensitive tables
-		  -- SELECT count(*) INTO v_cnt1 FROM information_schema.tables t WHERE EXISTS (SELECT REGEXP_MATCHES(s.table_name, '([A-Z]+)','g') FROM information_schema.tables s
-		  -- WHERE t.table_schema=s.table_schema AND t.table_name=s.table_name AND t.table_schema = quote_ident(in_schema) AND t.table_name = quote_ident(in_table) AND t.table_type = 'BASE TABLE');
-		  SELECT count(*) INTO v_cnt1 FROM information_schema.tables t WHERE EXISTS (SELECT REGEXP_MATCHES(s.table_name, '([A-Z]+)','g') FROM information_schema.tables s
-		  WHERE t.table_schema=s.table_schema AND t.table_name=s.table_name AND t.table_schema = in_schema AND t.table_name = in_table AND t.table_type = 'BASE TABLE');
-
-      --Issue#19 put double-quotes around SQL keyword column names
-      -- Issue#121: fix keyword lookup for table name not column name that does not apply here
-      -- SELECT COUNT(*) INTO v_cnt2 FROM pg_get_keywords() WHERE word = v_colrec.column_name AND catcode = 'R';
-      SELECT COUNT(*) INTO v_cnt2 FROM pg_get_keywords() WHERE word = in_table AND catcode = 'R';
-
+      -- Issue#17, Issue#19, Issue#121: quote a case-sensitive or keyword table name. quote_ident() quotes any name
+      -- that needs it -- mixed case, a keyword, a hyphen or other special character -- and escapes an embedded
+      -- double quote. This was an information_schema.tables self-join, which read every schema's tables each time,
+      -- plus a reserved-keyword check that missed type_func_name keywords and names with special characters.
       IF bInheritance THEN
         -- inheritance-based
-        IF v_cnt1 > 0 OR v_cnt2 > 0 THEN
-          -- Issue#31 fix
-          -- v_table_ddl := 'CREATE TABLE ' || in_schema || '."' || in_table || '"( '|| E'\n';
-          v_table_ddl := 'CREATE TABLE ' || v_schema || '."' || in_table || '"( '|| E'\n';
-        ELSE
-          -- Issue#31 fix
-          -- v_table_ddl := 'CREATE TABLE ' || in_schema || '.' || in_table || '( '|| E'\n';
-          v_table_ddl := 'CREATE TABLE ' || v_schema || '.' || in_table || '( '|| E'\n';
-        END IF;
+        v_table_ddl := 'CREATE TABLE ' || v_schema || '.' || quote_ident(in_table) || '( '|| E'\n';
 
         -- Jump to constraints section to add the check constraints
       ELSE
         -- declarative-based
         IF v_relopts <> '' THEN
-          IF v_cnt1 > 0 OR v_cnt2 > 0 THEN
-            -- Issue#31 fix
-            -- v_table_ddl := 'CREATE TABLE ' || in_schema || '."' || in_table || '" PARTITION OF ' || in_schema || '.' || v_parent || ' ' || v_partbound || v_relopts || ' ' || v_tablespace || '; ' || E'\n';
-            v_table_ddl := 'CREATE TABLE ' || v_schema || '."' || in_table || '" PARTITION OF ' || v_schema || '.' || v_parent || ' ' || v_partbound || v_relopts || ' ' || v_tablespace || '; ' || E'\n';
-				  ELSE
-				    -- Issue#31 fix
-				    -- v_table_ddl := 'CREATE TABLE ' || in_schema || '.' || in_table || ' PARTITION OF ' || in_schema || '.' || v_parent || ' ' || v_partbound || v_relopts || ' ' || v_tablespace || '; ' || E'\n';
-				    v_table_ddl := 'CREATE TABLE ' || v_schema || '.' || in_table || ' PARTITION OF ' || v_schema || '.' || v_parent || ' ' || v_partbound || v_relopts || ' ' || v_tablespace || '; ' || E'\n';
-				  END IF;
+          v_table_ddl := 'CREATE TABLE ' || v_schema || '.' || quote_ident(in_table) || ' PARTITION OF ' || v_schema || '.' || v_parent || ' ' || v_partbound || v_relopts || ' ' || v_tablespace || '; ' || E'\n';
         ELSE
-          IF v_cnt1 > 0 OR v_cnt2 > 0 THEN
-            -- Issue#31 fix
-            -- v_table_ddl := 'CREATE TABLE ' || in_schema || '."' || in_table || '" PARTITION OF ' || in_schema || '.' || v_parent || ' ' || v_partbound || ' ' || v_tablespace || '; ' || E'\n';
-            v_table_ddl := 'CREATE TABLE ' || v_schema || '."' || in_table || '" PARTITION OF ' || v_schema || '.' || v_parent || ' ' || v_partbound || ' ' || v_tablespace || '; ' || E'\n';
-				  ELSE
-				    -- Issue#31 fix
-				    -- v_table_ddl := 'CREATE TABLE ' || in_schema || '.' || in_table || ' PARTITION OF ' || in_schema || '.' || v_parent || ' ' || v_partbound || ' ' || v_tablespace || '; ' || E'\n';
-				    v_table_ddl := 'CREATE TABLE ' || v_schema || '.' || in_table || ' PARTITION OF ' || v_schema || '.' || v_parent || ' ' || v_partbound || ' ' || v_tablespace || '; ' || E'\n';
-				  END IF;
+          v_table_ddl := 'CREATE TABLE ' || v_schema || '.' || quote_ident(in_table) || ' PARTITION OF ' || v_schema || '.' || v_parent || ' ' || v_partbound || ' ' || v_tablespace || '; ' || E'\n';
         END IF;
         -- Jump to constraints and index section to add the check constraints and indexes and perhaps FKeys
       END IF;
@@ -576,20 +543,8 @@ $$
 
     -- start the create definition for regular tables unless we are in progress creating an inheritance-based child table
     IF NOT bPartition THEN
-      --Issue#17 fix for case-sensitive tables
-      -- SELECT count(*) INTO v_cnt1 FROM information_schema.tables t WHERE EXISTS (SELECT REGEXP_MATCHES(s.table_name, '([A-Z]+)','g') FROM information_schema.tables s
-      -- WHERE t.table_schema=s.table_schema AND t.table_name=s.table_name AND t.table_schema = quote_ident(in_schema) AND t.table_name = quote_ident(in_table) AND t.table_type = 'BASE TABLE');
-      SELECT count(*) INTO v_cnt1 FROM information_schema.tables t WHERE EXISTS (SELECT REGEXP_MATCHES(s.table_name, '([A-Z]+)','g') FROM information_schema.tables s
-      WHERE t.table_schema=s.table_schema AND t.table_name=s.table_name AND t.table_schema = in_schema AND t.table_name = in_table AND t.table_type = 'BASE TABLE');
-      IF v_cnt1 > 0 THEN
-        -- Issue#31 fix
-        -- v_table_ddl := 'CREATE ' || v_temp || ' TABLE ' || in_schema || '."' || in_table || '" (' || E'\n';
-        v_table_ddl := 'CREATE ' || v_temp || ' TABLE ' || v_schema || '."' || in_table || '" (' || E'\n';
-      ELSE
-        -- Issue#31 fix
-        -- v_table_ddl := 'CREATE ' || v_temp || ' TABLE ' || in_schema || '.' || in_table || ' (' || E'\n';
-        v_table_ddl := 'CREATE ' || v_temp || ' TABLE ' || v_schema || '.' || in_table || ' (' || E'\n';
-      END IF;
+      -- Issue#17, Issue#31: quote_ident() quotes a table name that needs it, as for a partition above.
+      v_table_ddl := 'CREATE ' || v_temp || ' TABLE ' || v_schema || '.' || quote_ident(in_table) || ' (' || E'\n';
     END IF;
     -- RAISE NOTICE 'DEBUG2: tabledef so far: %', v_table_ddl;
     -- define all of the columns in the table unless we are in progress creating an inheritance-based child table
@@ -620,18 +575,12 @@ $$
                                       v_coldef, v_colrec.column_name, v_colrec.data_type, quote_ident(v_colrec.udt_name), v_colrec.column_default, v_colrec.is_generated, v_colrec.generation_expression, bSerial, v_seqname;
          END IF;
 
-         --Issue#17 put double-quotes around case-sensitive column names
-         SELECT COUNT(*) INTO v_cnt1 FROM information_schema.columns t WHERE EXISTS (SELECT REGEXP_MATCHES(s.column_name, '([A-Z]+)','g') FROM information_schema.columns s
-         WHERE t.table_schema=s.table_schema and t.table_name=s.table_name and t.column_name=s.column_name AND t.table_schema = quote_ident(in_schema) AND column_name = v_colrec.column_name);
-
-         --Issue#19 put double-quotes around SQL keyword column names
-         SELECT COUNT(*) INTO v_cnt2 FROM pg_get_keywords() WHERE word = v_colrec.column_name AND catcode = 'R';
-
-         IF v_cnt1 > 0 OR v_cnt2 > 0 THEN
-           v_table_ddl := v_table_ddl || '  "' || v_colrec.column_name || '" ';
-         ELSE
-           v_table_ddl := v_table_ddl || '  ' || v_colrec.column_name || ' ';
-         END IF;
+         -- Issue#17, Issue#19: quote a case-sensitive or keyword column name. quote_ident() quotes any name that
+         -- needs it -- mixed case, a keyword, a hyphen or other special character -- and escapes an embedded double
+         -- quote. This was a self-join of information_schema.columns, which read every schema's columns for each
+         -- column cloned, and compared the schema with quote_ident(in_schema), so in a schema whose name needs
+         -- quoting it found nothing and a mixed-case column went unquoted.
+         v_table_ddl := v_table_ddl || '  ' || quote_ident(v_colrec.column_name) || ' ';
 
          IF v_colrec.column_default ILIKE 'nextval%' THEN
              -- Issue#32: handle explicit sequences for serial types as well simulating pg_dump manner.
@@ -764,7 +713,7 @@ $$
                 v_constraint_def  := v_constraintrec.constraint_definition;
                 v_table_ddl := v_table_ddl || '  ' -- note: two char spacer to start, to indent the column
                   || 'CONSTRAINT' || ' '
-                  || v_constraint_name || ' '
+                  || quote_ident(v_constraint_name) || ' '
                   || v_constraint_def
                   || ',' || E'\n';
             ELSE
@@ -788,7 +737,7 @@ $$
                 -- internal def
                 v_table_ddl := v_table_ddl || '  ' -- note: two char spacer to start, to indent the column
                   || 'CONSTRAINT' || ' '
-                  || v_constraint_name || ' '
+                  || quote_ident(v_constraint_name) || ' '
                   || v_constraint_def
                   || ',' || E'\n';
             ELSE
@@ -801,7 +750,7 @@ $$
             -- handle all other constraints besides PKEY and FKEYS as internal defs by default
             v_table_ddl := v_table_ddl || '  ' -- note: two char spacer to start, to indent the column
               || 'CONSTRAINT' || ' '
-              || v_constraint_name || ' '
+              || quote_ident(v_constraint_name) || ' '
               || v_constraint_def
               || ',' || E'\n';
         END IF;
@@ -837,7 +786,7 @@ $$
                 v_constraint_def  := v_constraintrec.constraint_definition;
                 v_table_ddl := v_table_ddl || '  ' -- note: two char spacer to start, to indent the column
                   || 'CONSTRAINT' || ' '
-                  || v_constraint_name || ' '
+                  || quote_ident(v_constraint_name) || ' '
                   || v_constraint_def
                   || ',' || E'\n';
             ELSE
@@ -858,7 +807,7 @@ $$
                 -- internal def
                 v_table_ddl := v_table_ddl || '  ' -- note: two char spacer to start, to indent the column
                   || 'CONSTRAINT' || ' '
-                  || v_constraint_name || ' '
+                  || quote_ident(v_constraint_name) || ' '
                   || v_constraint_def
                   || ',' || E'\n';
             ELSE
@@ -872,7 +821,7 @@ $$
             -- handle all other constraints besides PKEY and FKEYS as internal defs by default
             v_table_ddl := v_table_ddl || '  ' -- note: two char spacer to start, to indent the column
               || 'CONSTRAINT' || ' '
-              || v_constraint_name || ' '
+              || quote_ident(v_constraint_name) || ' '
               || v_constraint_def
               || ',' || E'\n';
         END IF;
@@ -1722,20 +1671,23 @@ BEGIN
   -- Otherwise, they would have to be re-initialized manually after they are cloned, i.e., nextval returns inaccurate info.
   -- NOTE: pg_dump exports serial columns the same as sequence columns, so while a table can be created with a serial column, when it is exported, it appears just like a sequence with nextval definition
 
+  -- Both pg_depend joins name the catalogues of the sequence and its table, classid and refclassid: pg_depend's
+  -- indexes lead with them, so without them the NOT EXISTS below, run once per sequence, scanned the whole of
+  -- pg_depend each time -- every schema's dependencies -- and the clone grew slower with every schema in the database.
   FOR relid, aschema, tblname, colname, seqname, deptype, attidentity, seqtype, coldef, formattype, seqowner, lastvalue IN
     SELECT a.attrelid as relid, tns.nspname AS schema, t.relname AS table_name, a.attname AS column_name, s.relname AS sequence_name, COALESCE(d.deptype, ''), COALESCE(a.attidentity, '') as attidentity,
     CASE WHEN a.attidentity IS NULL THEN '' WHEN a.attidentity in ('a','d') THEN 'IDENTITY' ELSE '' END as seqtype,
     (SELECT * FROM public.pg_get_coldef(tns.nspname,t.relname,a.attname)) as coldef, pg_catalog.format_type(a.atttypid, a.atttypmod) as format_type, pg_get_userbyid (s.relowner) as owner,
     (SELECT COALESCE(lastvalue, -999) as lastvalue FROM pg_sequences WHERE schemaname = source_schema AND sequencename = s.relname and sequenceowner = pg_get_userbyid (s.relowner)) as lastvalue
     FROM pg_namespace tns JOIN pg_class t ON tns.oid = t.relnamespace AND t.relkind IN ('p', 'r') JOIN pg_attribute a ON t.oid = a.attrelid AND NOT a.attisdropped
-    JOIN pg_depend d ON t.oid = d.refobjid AND d.refobjsubid = a.attnum JOIN pg_class s ON d.objid = s.oid and s.relkind = 'S' JOIN pg_namespace sns ON s.relnamespace = sns.oid AND tns.nspname = source_schema
+    JOIN pg_depend d ON d.refclassid = 'pg_catalog.pg_class'::regclass AND t.oid = d.refobjid AND d.refobjsubid = a.attnum AND d.classid = 'pg_catalog.pg_class'::regclass JOIN pg_class s ON d.objid = s.oid and s.relkind = 'S' JOIN pg_namespace sns ON s.relnamespace = sns.oid AND tns.nspname = source_schema
     UNION
     SELECT 0 as relid, ss.schemaname as schema, '' AS table_name, '' as column_name, ss.sequencename as sequence_name, '' as deptype, '' as attidentity, '' as seqtype, '' as coldef, ss.data_type::text as format_type,
     ss.sequenceowner as owner, COALESCE(ss.last_value, -999) as lastvalue
     FROM pg_sequences ss where ss.schemaname = source_schema
     AND NOT EXISTS
     (SELECT 1 FROM pg_namespace tns JOIN pg_class t ON tns.oid = t.relnamespace AND t.relkind IN ('p', 'r') JOIN pg_attribute a ON t.oid = a.attrelid AND NOT a.attisdropped
-    JOIN pg_depend d ON t.oid = d.refobjid AND d.refobjsubid = a.attnum JOIN pg_class s ON d.objid = s.oid and s.relkind = 'S' JOIN pg_namespace sns ON s.relnamespace = sns.oid AND tns.nspname = source_schema and s.relname = ss.sequencename)
+    JOIN pg_depend d ON d.refclassid = 'pg_catalog.pg_class'::regclass AND t.oid = d.refobjid AND d.refobjsubid = a.attnum AND d.classid = 'pg_catalog.pg_class'::regclass JOIN pg_class s ON d.objid = s.oid and s.relkind = 'S' JOIN pg_namespace sns ON s.relnamespace = sns.oid AND tns.nspname = source_schema and s.relname = ss.sequencename)
     ORDER BY 5
   LOOP
     cnt := cnt + 1;
@@ -2322,7 +2274,9 @@ BEGIN
       select count(*) into cnt2 from pg_class c, pg_attribute a, pg_namespace n
           -- Issue#140
           -- where a.attrelid = c.oid and c.relname = quote_ident(tblname) and n.oid = c.relnamespace and n.nspname = quote_ident(source_schema) and a.attidentity = 'a';
-          where a.attrelid = c.oid and c.relname = quote_ident(tblname) and n.oid = c.relnamespace and n.nspname = source_schema and a.attidentity = 'a';
+          -- relname is the table's own name, so it is compared with tblname as it is: quote_ident(tblname) never matched
+          -- a name that needs quoting, OVERRIDING SYSTEM VALUE was left off, and copying the rows failed.
+          where a.attrelid = c.oid and c.relname = tblname and n.oid = c.relnamespace and n.nspname = source_schema and a.attidentity = 'a';
       buffer3 := '';
       IF cnt2 > 0 THEN
           buffer3 := ' OVERRIDING SYSTEM VALUE';
@@ -2366,7 +2320,8 @@ BEGIN
           -- Issue#101: assume direct copy with text cast, add to separate array
           -- Issue#140
           -- SELECT * INTO buffer3 FROM public.get_insert_stmt_ddl(quote_ident(source_schema), quote_ident(dest_schema), quote_ident(tblname), True);
-          SELECT * INTO buffer3 FROM public.get_insert_stmt_ddl(source_schema, dest_schema, quote_ident(tblname), True);
+          -- The table's own name: get_insert_stmt_ddl() looks its columns up by it, and quotes it where it writes it.
+          SELECT * INTO buffer3 FROM public.get_insert_stmt_ddl(source_schema, dest_schema, tblname, True);
 
           -- Issue#140 check for invalid statement
           IF buffer3 = '' THEN
@@ -2892,7 +2847,8 @@ BEGIN
           -- Issue#101: assume direct copy with text cast, add to separate array
           -- Issue#140
           -- SELECT * INTO buffer3 FROM public.get_insert_stmt_ddl(quote_ident(source_schema), quote_ident(dest_schema), quote_ident(tblname), True);
-          SELECT * INTO buffer3 FROM public.get_insert_stmt_ddl(source_schema, dest_schema, quote_ident(tblname), True);
+          -- The table's own name: get_insert_stmt_ddl() looks its columns up by it, and quotes it where it writes it.
+          SELECT * INTO buffer3 FROM public.get_insert_stmt_ddl(source_schema, dest_schema, tblname, True);
 
           -- Issue#140 check for invalid statement
           IF buffer3 = '' THEN

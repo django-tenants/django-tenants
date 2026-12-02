@@ -1389,6 +1389,105 @@ class CloneSchemaTest(BaseTestCase):
         self.assertIn('mydemo15.members', using)
         self.assertNotIn(' demo15.members', using)
 
+    def test_clone_schema_whose_name_needs_quoting_keeps_a_mixed_case_column(self):
+        """A mixed-case column, in a table pg_get_tabledef() writes, in a schema whose name needs quoting.
+
+        pg_get_tabledef() decided whether to quote a column by looking it up in information_schema.columns
+        under ``quote_ident(in_schema)``, which quotes a hyphenated name, so it found nothing there: the
+        column went into the CREATE TABLE unquoted, folded to lower case, and copying the rows failed with:
+        column "FlagName" of relation "flagged" does not exist.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s8-hyphen')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s8.test.com').save()
+
+        with connection.cursor() as cursor:
+            # An enum is information_schema's USER-DEFINED, which sends the table through pg_get_tabledef().
+            cursor.execute('CREATE TYPE "s8-hyphen".flag_kind AS ENUM (\'a\', \'b\')')
+            cursor.execute(
+                'CREATE TABLE "s8-hyphen".flagged (id serial PRIMARY KEY, kind "s8-hyphen".flag_kind, "FlagName" text)'
+            )
+            cursor.execute('INSERT INTO "s8-hyphen".flagged (kind, "FlagName") VALUES (\'a\', \'first\')')
+
+        CloneSchema().clone_schema(base_schema_name='s8-hyphen', new_schema_name='d8-hyphen')
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'd8-hyphen' AND table_name = 'flagged' ORDER BY ordinal_position"
+            )
+            self.assertEqual([row[0] for row in cursor.fetchall()], ['id', 'kind', 'FlagName'])
+            cursor.execute('SELECT "FlagName" FROM "d8-hyphen".flagged')
+            self.assertEqual(cursor.fetchall(), [('first',)])
+
+    def test_clone_schema_quotes_table_and_column_names_that_need_it(self):
+        """Table and column names pg_get_tabledef() writes are quoted whenever they need to be.
+
+        It quoted a name only if it had a capital letter or was a reserved keyword, so a name with a hyphen, one
+        that starts with a digit, or a type/function-name keyword such as ``left`` went into the CREATE TABLE bare
+        and the clone failed with a syntax error; a name with a double quote in it was not escaped. Constraint
+        names were not quoted at all, so a mixed-case CHECK constraint came out in lower case.
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s9-hyphen')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s9.test.com').save()
+
+        columns = ['id', 'kind', 'FlagName', 'my-col', '1st', 'left', 'user', 'say"hi']
+        quoted = ', '.join('"%s"' % c.replace('"', '""') for c in columns[2:])
+        with connection.cursor() as cursor:
+            # An enum is information_schema's USER-DEFINED, which sends the table through pg_get_tabledef().
+            cursor.execute('CREATE TYPE "s9-hyphen".flag_kind AS ENUM (\'a\', \'b\')')
+            cursor.execute(
+                'CREATE TABLE "s9-hyphen"."Flag-Items" (id serial PRIMARY KEY, kind "s9-hyphen".flag_kind, %s)'
+                % ', '.join('%s text' % c for c in quoted.split(', '))
+            )
+            cursor.execute('ALTER TABLE "s9-hyphen"."Flag-Items" ADD CONSTRAINT "Chk_MyCol" CHECK ("my-col" <> \'\')')
+            cursor.execute(
+                'INSERT INTO "s9-hyphen"."Flag-Items" (kind, %s) VALUES (\'a\', %s)'
+                % (quoted, ', '.join(['%s'] * 6)), ['f', 'm', '1', 'l', 'u', 's']
+            )
+
+        CloneSchema().clone_schema(base_schema_name='s9-hyphen', new_schema_name='d9-hyphen')
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'd9-hyphen' AND table_name = 'Flag-Items' ORDER BY ordinal_position"
+            )
+            self.assertEqual([row[0] for row in cursor.fetchall()], columns)
+            cursor.execute('SELECT %s FROM "d9-hyphen"."Flag-Items"' % quoted)
+            self.assertEqual(cursor.fetchall(), [('f', 'm', '1', 'l', 'u', 's')])
+            cursor.execute(
+                "SELECT co.conname FROM pg_constraint co JOIN pg_class c ON c.oid = co.conrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = 'd9-hyphen' AND c.relname = 'Flag-Items' AND co.contype IN ('c', 'p') ORDER BY 1"
+            )
+            self.assertEqual([row[0] for row in cursor.fetchall()], ['Chk_MyCol', 'Flag-Items_pkey'])
+
+    def test_clone_schema_copies_rows_of_a_mixed_case_table_with_an_identity_column(self):
+        """Rows of a table whose name needs quoting and which has a GENERATED ALWAYS identity column are copied.
+
+        The check for identity columns compared pg_class.relname with quote_ident(tblname), which never matches a
+        name that needs quoting, so OVERRIDING SYSTEM VALUE was left off the INSERT and copying the rows failed with:
+        cannot insert a non-DEFAULT value into column "id".
+        """
+        Client = get_tenant_model()
+        tenant = Client(schema_name='s12')
+        tenant.save()
+        get_tenant_domain_model()(tenant=tenant, domain='s12.test.com').save()
+
+        with connection.cursor() as cursor:
+            cursor.execute('CREATE TABLE s12."IdOnly" (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, note text)')
+            cursor.execute('INSERT INTO s12."IdOnly" (note) VALUES (\'first\'), (\'second\')')
+
+        CloneSchema().clone_schema(base_schema_name='s12', new_schema_name='d12')
+
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT id, note FROM d12."IdOnly" ORDER BY id')
+            self.assertEqual(cursor.fetchall(), [(1, 'first'), (2, 'second')])
+
     def test_clone_schema_keeps_unique_constraint_names(self):
         """A clone's unique constraints carry their source's names.
 
