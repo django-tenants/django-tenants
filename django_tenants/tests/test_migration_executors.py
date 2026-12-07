@@ -322,3 +322,47 @@ class MultiprocessingExecutorMaxTasksPerChildTests(SimpleTestCase):
     @override_settings(TENANT_MULTIPROCESSING_MAX_TASKS_PER_CHILD=3)
     def test_setting_is_passed_to_the_pool_multi_type(self):
         self.assertEqual(self.pool_kwargs(multi_type=True)["maxtasksperchild"], 3)
+
+
+class MultiprocessingExecutorPoolCleanupTests(SimpleTestCase):
+    """The worker pool is closed and joined once the migrations have run. #1280
+
+    Without this its worker processes stay alive until the pool is
+    garbage-collected, which Python reports as a ResourceWarning.
+    """
+
+    def run_executor(self, pool, multi_type=False):
+        executor = MultiprocessingExecutor([], {})
+        with mock.patch(f"{MULTIPROC}.get_pool", return_value=pool), \
+                mock.patch("django.db.connections"):
+            if multi_type:
+                executor.run_multi_type_migrations(tenants=[("s1", "type1"), ("s2", "type2")])
+            else:
+                executor.run_migrations(tenants=["tenant1", "tenant2"])
+
+    def pool_calls(self, pool):
+        return [name for name, args, kwargs in pool.method_calls]
+
+    def test_pool_is_closed_and_joined(self):
+        pool = mock.Mock()
+        self.run_executor(pool)
+        self.assertEqual(self.pool_calls(pool), ["map", "close", "join"])
+
+    def test_pool_is_closed_and_joined_multi_type(self):
+        pool = mock.Mock()
+        self.run_executor(pool, multi_type=True)
+        self.assertEqual(self.pool_calls(pool), ["map", "close", "join"])
+
+    def test_pool_is_closed_and_joined_when_a_migration_fails(self):
+        pool = mock.Mock()
+        pool.map.side_effect = RuntimeError("migration failed")
+        with self.assertRaisesMessage(RuntimeError, "migration failed"):
+            self.run_executor(pool)
+        self.assertEqual(self.pool_calls(pool), ["map", "close", "join"])
+
+    def test_pool_is_closed_and_joined_when_a_migration_fails_multi_type(self):
+        pool = mock.Mock()
+        pool.map.side_effect = RuntimeError("migration failed")
+        with self.assertRaisesMessage(RuntimeError, "migration failed"):
+            self.run_executor(pool, multi_type=True)
+        self.assertEqual(self.pool_calls(pool), ["map", "close", "join"])
