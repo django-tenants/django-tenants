@@ -10,3 +10,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # Sphinx 8.2 requires docutils < 0.22; bump both together by hand.
+      - dependency-name: "docutils"
+        versions: [">=0.22"]
