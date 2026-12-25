@@ -1,5 +1,6 @@
 graft docs
 graft examples
 graft dts_test_project
+graft django_tenants/tests
 
 global-exclude *.py[cod] __pycache__
