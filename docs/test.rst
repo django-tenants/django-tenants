@@ -162,11 +162,16 @@ Other fixtures that need the tenant schema should also depend on ``tenant``.
         assert connection.schema_name == tenant.schema_name
 
 
-When the test finishes, ``tenant_context`` restores the previous schema. With
-the default ``db`` fixture, the transaction rolls back both the tenant records
-and the PostgreSQL schema. Tests using ``transactional_db`` or
-``@pytest.mark.django_db(transaction=True)`` need to clean up the schema
-explicitly.
+When the test finishes, ``tenant_context`` restores the previous schema. The
+default ``db`` fixture rolls back both the tenant records and the PostgreSQL
+schema. This keeps tests isolated, but each test that requests ``tenant``
+creates the schema and runs the tenant migrations again.
+
+The rollback also means that ``transaction.on_commit()`` callbacks won't run
+automatically. To test a callback, use pytest-django's
+``django_capture_on_commit_callbacks`` fixture around the code that registers
+it. Tests using ``transactional_db`` or ``@pytest.mark.django_db(transaction=True)``
+need to clean up the schema explicitly.
 
 
 Running tests faster
