@@ -115,6 +115,65 @@ By default the domain name is ``tenant.test.com`` and the schema name is ``test`
 You can set the the verbosity by overriding the ``get_verbosity`` method.
 
 
+Using pytest-django
+-------------------
+For function-based tests, configure ``pytest-django`` with your project's
+``DJANGO_SETTINGS_MODULE``. Its ``db`` fixture gives you database access, but
+doesn't create a tenant. Add a fixture to ``conftest.py`` that saves a tenant
+and keeps its schema active for the duration of the test.
+
+.. code-block:: python
+
+    import pytest
+
+    from django_tenants.test.client import TenantClient
+    from django_tenants.utils import (
+        get_tenant_domain_model, get_tenant_model, tenant_context,
+    )
+
+
+    @pytest.fixture
+    def tenant(db):
+        tenant = get_tenant_model()(schema_name="pytest_tenant")
+        tenant.save(verbosity=0)
+        get_tenant_domain_model().objects.create(tenant=tenant, domain="testserver")
+        with tenant_context(tenant):
+            yield tenant
+
+
+    @pytest.fixture
+    def tenant_client(tenant):
+        return TenantClient(tenant)
+
+
+Supply any other required fields on your tenant and domain models. The example
+assumes ``auto_create_schema=True`` and uses Django's default test host,
+``testserver``, so the middleware can resolve requests to this tenant.
+
+Request ``tenant`` for ORM queries or ``tenant_client`` to make HTTP requests.
+Other fixtures that need the tenant schema should also depend on ``tenant``.
+
+.. code-block:: python
+
+    from django.db import connection
+
+
+    def test_tenant_schema(tenant):
+        assert connection.schema_name == tenant.schema_name
+
+
+When the test finishes, ``tenant_context`` restores the previous schema. The
+default ``db`` fixture rolls back both the tenant records and the PostgreSQL
+schema. This keeps tests isolated, but each test that requests ``tenant``
+creates the schema and runs the tenant migrations again.
+
+The rollback also means that ``transaction.on_commit()`` callbacks won't run
+automatically. To test a callback, use pytest-django's
+``django_capture_on_commit_callbacks`` fixture around the code that registers
+it. Tests using ``transactional_db`` or ``@pytest.mark.django_db(transaction=True)``
+need to clean up the schema explicitly.
+
+
 Running tests faster
 --------------------
 Using the ``TenantTestCase`` can make running your tests really slow quite early in your project. This is due to the fact that it drops, recreates the test schema and runs migrations for every ``TenantTestCase`` you have. If you want to gain speed, there's a ``FastTenantTestCase`` where the test schema will be created and migrations ran only once. The gain in speed is noticeable but be aware that by using this you will be perpetrating state between your test cases. Please make sure they won't be affected by this.
