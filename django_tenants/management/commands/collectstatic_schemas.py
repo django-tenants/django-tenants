@@ -30,7 +30,8 @@ class Command(TenantWrappedCommand):
 
     def collect_tenant(self, tenant, *args, **options):
         with tenant_context(tenant):
-            self.command_instance.execute(*args, **options)
+            # collectstatic remembers copied paths for the lifetime of the command.
+            self.COMMAND().execute(*args, **options)
 
     def handle(self, *args, **options):
         if options.get("all_schemas"):
